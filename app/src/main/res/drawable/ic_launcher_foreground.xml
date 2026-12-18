@@ -1,0 +1,60 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Source artwork: 280x280 SVG (lime X bars + sound-wave arcs on black),
+         nested transforms mirror the SVG groups. -->
+    <group
+        android:translateX="16.2"
+        android:translateY="16.2"
+        android:scaleX="0.27"
+        android:scaleY="0.27">
+        <group
+            android:pivotX="140"
+            android:pivotY="140"
+            android:scaleX="1.6"
+            android:scaleY="1.6">
+            <group
+                android:translateX="0"
+                android:translateY="-32">
+                <!-- X bars (plus rotated 45 degrees) -->
+                <group
+                    android:rotation="45"
+                    android:pivotX="140"
+                    android:pivotY="140">
+                    <path
+                        android:pathData="M140 118 L145 126 L145 154 L140 162 L135 154 L135 126 Z"
+                        android:fillColor="#D4FF3F" />
+                    <path
+                        android:pathData="M118 140 L126 135 L154 135 L162 140 L154 145 L126 145 Z"
+                        android:fillColor="#D4FF3F" />
+                </group>
+                <!-- sound-wave arcs -->
+                <group
+                    android:rotation="180"
+                    android:pivotX="140"
+                    android:pivotY="140">
+                    <path
+                        android:pathData="M118.0 101.9 A44 44 0 0 1 162.0 101.9"
+                        android:fillColor="#00000000"
+                        android:strokeColor="#D4FF3F"
+                        android:strokeWidth="7"
+                        android:strokeLineCap="round" />
+                    <path
+                        android:pathData="M110.0 88.0 A60 60 0 0 1 170.0 88.0"
+                        android:fillColor="#00000000"
+                        android:strokeColor="#D4FF3F"
+                        android:strokeWidth="7"
+                        android:strokeLineCap="round" />
+                    <path
+                        android:pathData="M102.0 74.2 A76 76 0 0 1 178.0 74.2"
+                        android:fillColor="#00000000"
+                        android:strokeColor="#D4FF3F"
+                        android:strokeWidth="7"
+                        android:strokeLineCap="round" />
+                </group>
+            </group>
+        </group>
+    </group>
+</vector>
