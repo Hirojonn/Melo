@@ -54,6 +54,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -155,6 +156,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+
 import android.content.Intent
 import android.content.SharedPreferences
 import android.webkit.CookieManager
@@ -176,6 +179,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
@@ -370,7 +374,7 @@ internal fun MeloApp(
     onSeek: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onToggleRepeat: () -> Unit,
-    onSwitchSource: (Boolean) -> Unit,
+    onSwitchSource: (String) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveQueueItem: (Int) -> Unit,
     onRequestPermission: () -> Unit,
@@ -384,6 +388,11 @@ internal fun MeloApp(
         ) == 0f
     }
     var destination by remember { mutableStateOf(Destination.Home) }
+    // Remembers the tab the user was on before opening the player.
+    var lastSection by remember { mutableStateOf(Destination.Home) }
+    LaunchedEffect(destination) {
+        if (destination != Destination.NowPlaying) lastSection = destination
+    }
     var query by remember { mutableStateOf("") }
     var libraryTab by remember { mutableStateOf(LibraryTab.Songs) }
     val uiPrefs = remember {
@@ -499,22 +508,18 @@ internal fun MeloApp(
             AnimatedContent(
                 targetState = destination,
                 transitionSpec = {
-                    if (reduceMotion) {
-                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                    } else if (
-                        initialState == Destination.NowPlaying ||
-                        targetState == Destination.NowPlaying
+                    if (reduceMotion ||
+                        targetState == Destination.NowPlaying ||
+                        initialState == Destination.NowPlaying
                     ) {
-                        // Player open/close: fade only, with a faster exit.
-                        // Sliding two full-screen trees (Home lists + player)
-                        // rasterized both layers every frame and janked.
-                        fadeIn(motionEnterTween(MotionDurations.Base)) togetherWith
-                            fadeOut(tween(120))
+                        // Player open/close switches instantly here. The player
+                        // runs its own small slide-up on the controls only,
+                        // which avoids full-screen transition glitches.
+                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                     } else {
-                        (fadeIn(motionEnterTween(MotionDurations.Base)) +
-                            slideInHorizontally(motionEnterTween(MotionDurations.Base)) { it / 12 }) togetherWith
-                            (fadeOut(motionExitTween(MotionDurations.Base)) +
-                                slideOutHorizontally(motionExitTween(MotionDurations.Base)) { -it / 12 })
+                        // Light fade only for tabs.
+                        fadeIn(tween(MotionDurations.Enter, easing = MotionStandardEasing)) togetherWith
+                            fadeOut(tween(MotionDurations.Exit, easing = MotionStandardEasing))
                     }
                 },
                 label = "main screen",
@@ -609,7 +614,7 @@ internal fun MeloApp(
                                 uiPrefs.edit().putString("liked_tracks", updated.joinToString(",")).apply()
                             }
                         },
-                        onClose = { destination = Destination.Home },
+                        onClose = { destination = lastSection },
                         onPlayPause = onPlayPause,
                         onPrevious = onPrevious,
                         onNext = onNext,
@@ -722,7 +727,7 @@ private fun HomeScreen(
     var freshResolvingId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         val cachedAge = android.os.SystemClock.elapsedRealtime() - FreshPicksCache.fetchedAtMs
-        if (FreshPicksCache.tracks.isNotEmpty() && cachedAge in 0..10 * 60_000L) {
+        if (FreshPicksCache.tracks.isNotEmpty() && cachedAge in 0..30 * 60_000L) {
             freshYt = FreshPicksCache.tracks
             freshLoading = false
             recentPlayed = withContext(Dispatchers.IO) {
@@ -759,8 +764,8 @@ private fun HomeScreen(
         // Filipino (OPM) artists are prioritized right after the user's own
         // repeatedly-played artists, ahead of international pop.
         val seedArtists = (historyArtists + opmArtists + popArtists).distinct().take(8)
-        val queries = seedArtists.take(4).map { "$it greatest hits" } +
-            seedArtists.drop(4).take(3).map { "$it top songs" }
+        // 4 parallel searches are enough for 8 picks and keep launch fast.
+        val queries = seedArtists.take(4).map { "$it greatest hits" }
         val fetched = coroutineScope {
             queries.map { query ->
                 async { YouTubeMusic.search(query, homeContext).getOrDefault(emptyList()) }
@@ -799,6 +804,16 @@ private fun HomeScreen(
         FreshPicksCache.tracks = freshYt
         FreshPicksCache.fetchedAtMs = android.os.SystemClock.elapsedRealtime()
         freshLoading = false
+    }
+
+    // Warm stream URLs for the top picks and recent songs before the user
+    // taps, so the first play starts without a network wait.
+    LaunchedEffect(freshYt, recentPlayed) {
+        val ids = (recentPlayed.take(2).mapNotNull { it.videoId } +
+            freshYt.take(3).map { it.videoId }).distinct()
+        ids.forEach { id ->
+            launch { YouTubeMusic.prefetchStream(id, homeContext) }
+        }
     }
 
     val greeting = remember {
@@ -892,7 +907,11 @@ private fun HomeScreen(
                     Column(
                         modifier = Modifier.width(132.dp)
                             .clickable {
-                                onPlayOnlineQueue(recentPlayed.map { it.toAddonTrack() }, entryIndex, null)
+                                onPlayOnlineQueue(
+                                    recentPlayed.map { it.toAddonTrack() },
+                                    entryIndex,
+                                    recentPlayed[entryIndex].videoId,
+                                )
                             },
                     ) {
                         GeometricCover(
@@ -1091,29 +1110,11 @@ private fun SearchScreen(
         recentSearches = updated
         searchPrefs.edit().putString("search_history", updated.joinToString("\n")).apply()
     }
-    var visibleTracks by remember { mutableStateOf(emptyList<Track>()) }
-    var filtering by remember { mutableStateOf(false) }
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    LaunchedEffect(tracks, query) {
-        val term = query.trim()
-        if (term.isEmpty()) {
-            visibleTracks = emptyList()
-            filtering = false
-        } else {
-            filtering = true
-            delay(200)
-            visibleTracks = withContext(Dispatchers.Default) {
-                tracks.filter {
-                    it.title.contains(term, ignoreCase = true) ||
-                        it.artist.contains(term, ignoreCase = true) ||
-                        it.album.contains(term, ignoreCase = true)
-                }
-            }
-            filtering = false
-        }
-    }
-
+    // Online-only search: local music has its own search in Library.
+    // Each source gets its own timeout so one slow source cannot block
+    // the other results.
     LaunchedEffect(query, addonConfigs) {
         val term = query.trim()
         if (term.isEmpty()) {
@@ -1126,13 +1127,19 @@ private fun SearchScreen(
         if (enabled.isEmpty()) {
             onlineTracks = emptyList()
             onlineLoading = false
+            remoteError = "No online sources are enabled."
             return@LaunchedEffect
         }
         onlineLoading = true
-        delay(450)
+        remoteError = null
+        delay(350)
         val results = coroutineScope {
             enabled.map { config ->
-                async { AddonClient.search(config, term).getOrDefault(emptyList()) }
+                async {
+                    withTimeoutOrNull(8_000) {
+                        AddonClient.search(config, term).getOrDefault(emptyList())
+                    } ?: emptyList()
+                }
             }.awaitAll().flatten()
         }
         onlineTracks = results.take(24)
@@ -1147,15 +1154,34 @@ private fun SearchScreen(
             return@LaunchedEffect
         }
         ytLoading = true
-        delay(450)
-        ytTracks = YouTubeMusic.search(term, searchContext).getOrDefault(emptyList())
+        delay(350)
+        ytTracks = withTimeoutOrNull(8_000) {
+            YouTubeMusic.search(term, searchContext).getOrDefault(emptyList())
+        } ?: emptyList()
         ytLoading = false
+    }
+
+    // Prefetch the top results so the first tap plays at once.
+    LaunchedEffect(ytTracks) {
+        ytTracks.take(2).forEach { track ->
+            launch { YouTubeMusic.prefetchStream(track.videoId, searchContext) }
+        }
+    }
+
+    // Remember what the user searched for once results settle, so the search
+    // window shows a real history even without pressing Enter.
+    LaunchedEffect(query, ytLoading, onlineLoading) {
+        val term = query.trim()
+        if (term.length >= 2 && !ytLoading && !onlineLoading) {
+            recordSearch(term)
+        }
     }
 
     // Tapping any result plays that section's list as the queue (Spotify-style);
     // resolution of the tapped song happens in the player.
     fun playYouTubeTrack(index: Int) {
         val yt = ytTracks.take(12).getOrNull(index) ?: return
+        recordSearch(query)
         resolvingKey = "yt:${yt.videoId}"
         remoteError = null
         onPlayYouTubeQueue(ytTracks.take(12), index)
@@ -1167,10 +1193,19 @@ private fun SearchScreen(
             .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 208.dp),
     ) {
         Text(
+            "DISCOVER",
+            color = Muted,
+            fontSize = 11.sp,
+            letterSpacing = 1.4.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
             "Search",
+            modifier = Modifier.padding(top = 4.dp),
             color = Ink,
             fontFamily = BricolageGrotesque,
-            fontSize = 32.sp,
+            fontSize = 40.sp,
+            lineHeight = 42.sp,
             fontWeight = FontWeight.ExtraBold,
         )
         SearchField(
@@ -1204,187 +1239,106 @@ private fun SearchScreen(
                             fontFamily = DmSans,
                         )
                     }
-                    recentSearches.forEachIndexed { index, term ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                .clickable { onQueryChange(term) }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        recentSearches.forEach { term ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                palette.surface,
+                                                palette.surface.mixedWith(palette.background, 0.35f),
+                                            ),
+                                        ),
+                                    )
+                                    .border(1.dp, Rule.copy(alpha = 0.9f), RoundedCornerShape(16.dp))
+                                    .clickable { onQueryChange(term) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(34.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(Lime.copy(alpha = 0.18f))
+                                        .border(1.dp, LimeDeep.copy(alpha = 0.5f), RoundedCornerShape(11.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    MeloIcon(IconType.Search, Modifier.size(16.dp), Ink)
+                                }
+                                Text(
+                                    term,
+                                    modifier = Modifier.weight(1f).padding(start = 12.dp),
+                                    color = Ink,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = DmSans,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text("›", color = Muted, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 26.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    palette.surface,
+                                    palette.surface.mixedWith(palette.background, 0.45f),
+                                ),
+                            ),
+                        )
+                        .border(1.dp, Rule.copy(alpha = 0.9f), RoundedCornerShape(22.dp))
+                        .padding(18.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier.size(40.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(Brush.verticalGradient(listOf(Lime, LimeDeep))),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            MeloIcon(IconType.Search, Modifier.size(18.dp), Muted)
+                            MeloIcon(IconType.Search, Modifier.size(20.dp), Color(0xFF111111))
+                        }
+                        Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(
-                                term,
-                                modifier = Modifier.padding(start = 12.dp),
+                                "Search online music",
                                 color = Ink,
-                                fontSize = 15.sp,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
                                 fontFamily = DmSans,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "Songs, artists and albums from YouTube Music and your online sources.",
+                                modifier = Modifier.padding(top = 2.dp),
+                                color = Muted,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                fontFamily = DmSans,
                             )
                         }
-                        if (index < recentSearches.lastIndex) {
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(Rule))
-                        }
                     }
-                }
-                SectionTitle("Suggested for you", Modifier.padding(top = 24.dp, bottom = 4.dp))
-                if (tracks.isEmpty()) {
                     Text(
-                        "No local songs found on this device.",
+                        "Local songs are in Library → Offline.",
+                        modifier = Modifier.padding(top = 12.dp),
                         color = Muted,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(vertical = 14.dp),
-                    )
-                } else {
-                    tracks.take(8).forEachIndexed { index, track ->
-                        FreshPickRow(
-                            index = index,
-                            title = track.title,
-                            artist = track.artist,
-                            durationMs = track.durationMs,
-                            artwork = track.artworkUri,
-                            isCurrent = currentTrack?.id == "local:${track.id}",
-                            isPlaying = isPlaying,
-                            onClick = { onPlayTrackQueue(track, tracks.take(8)) },
-                        )
-                        if (index < minOf(tracks.size, 8) - 1) {
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(Rule))
-                        }
-                    }
-                }
-            }
-            filtering -> {
-                SectionTitle("Results", Modifier.padding(top = 24.dp, bottom = 4.dp))
-                Text(
-                    "Searching local music…",
-                    color = Muted,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 14.dp),
-                )
-            }
-            visibleTracks.isEmpty() -> {
-                SectionTitle("Results", Modifier.padding(top = 24.dp, bottom = 4.dp))
-                Text(
-                    "No local songs match this search.",
-                    color = Muted,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 14.dp),
-                )
-            }
-            else -> {
-                SectionTitle("Songs", Modifier.padding(top = 24.dp, bottom = 4.dp))
-                // Search lives in a scroll Column (not lazy): composing
-                // hundreds of rows for a broad query spikes the UI thread.
-                // Cap composed rows; albums/artists below still use all hits.
-                visibleTracks.take(60).forEachIndexed { index, track ->
-                FreshPickRow(
-                    index = index,
-                    title = track.title,
-                    artist = track.artist,
-                    durationMs = track.durationMs,
-                    artwork = track.artworkUri,
-                    isCurrent = currentTrack?.id == "local:${track.id}",
-                    isPlaying = isPlaying,
-                    onClick = { onPlayTrackQueue(track, visibleTracks) },
-                )
-                if (index < visibleTracks.lastIndex) {
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(Rule))
-                }
-                }
-                if (visibleTracks.size > 60) {
-                    Text(
-                        "Showing first 60 results — refine your search",
-                        color = Muted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(vertical = 10.dp),
+                        fontSize = 11.sp,
+                        fontFamily = DmSans,
                     )
                 }
             }
-        }
-
-        if (query.isNotBlank() && visibleTracks.isNotEmpty()) {
-            val matchedAlbums = visibleTracks
-                .groupBy { it.album }
-                .entries
-                .filter { it.key.isNotBlank() && it.key != "Unknown album" }
-                .take(3)
-            if (matchedAlbums.isNotEmpty()) {
-                SectionTitle("Albums", Modifier.padding(top = 26.dp, bottom = 4.dp))
-                matchedAlbums.forEach { (album, albumTracks) ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                            .clickable {
-                                albumTracks.firstOrNull()?.let { onPlayTrackQueue(it, albumTracks) }
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        GeometricCover(
-                            index = album.hashCode().and(Int.MAX_VALUE),
-                            modifier = Modifier.size(48.dp),
-                            shape = RoundedCornerShape(MeloRadius.md),
-                            artwork = albumTracks.firstOrNull()?.artworkUri,
-                        )
-                        Column(modifier = Modifier.weight(1f).padding(start = MeloSpacing.md)) {
-                            Text(
-                                album,
-                                color = Ink,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = DmSans,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                "${albumTracks.firstOrNull()?.artist.orEmpty()} · ${albumTracks.size} songs",
-                                color = Muted,
-                                fontSize = 12.sp,
-                                fontFamily = DmSans,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
+            ytLoading && onlineLoading && ytTracks.isEmpty() && onlineTracks.isEmpty() -> {
+                SectionTitle("Searching…", Modifier.padding(top = 24.dp, bottom = 4.dp))
+                SkeletonRows(count = 4, modifier = Modifier.padding(vertical = 10.dp))
             }
-            val matchedArtists = visibleTracks.groupBy { it.artist }.entries.take(3)
-            if (matchedArtists.isNotEmpty()) {
-                SectionTitle("Artists", Modifier.padding(top = 18.dp, bottom = 4.dp))
-                matchedArtists.forEach { (artist, artistTracks) ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                            .clickable {
-                                artistTracks.firstOrNull()?.let { onPlayTrackQueue(it, artistTracks) }
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        GeometricCover(
-                            index = artist.hashCode().and(Int.MAX_VALUE),
-                            modifier = Modifier.size(48.dp),
-                            shape = RoundedCornerShape(MeloRadius.pill),
-                            artwork = artistTracks.firstOrNull()?.artworkUri,
-                        )
-                        Column(modifier = Modifier.weight(1f).padding(start = MeloSpacing.md)) {
-                            Text(
-                                artist,
-                                color = Ink,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = DmSans,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                "${artistTracks.size} songs",
-                                color = Muted,
-                                fontSize = 12.sp,
-                                fontFamily = DmSans,
-                            )
-                        }
-                    }
-                }
-            }
+            else -> Unit
         }
 
         if (query.isNotBlank() && (ytLoading || ytTracks.isNotEmpty())) {
@@ -1463,6 +1417,7 @@ private fun SearchScreen(
                         isCurrent = currentTrack?.localTrack?.id == placeholderId,
                         isPlaying = isPlaying,
                         onClick = {
+                            recordSearch(query)
                             resolvingKey = "${track.sourceId}:${track.id}"
                             remoteError = null
                             val hintCandidates = ytTracks.map { yt ->
@@ -1797,33 +1752,17 @@ private fun SettingsScreen(
 
     fun addAddonFromUrl(url: String, nameOverride: String? = null) {
         if (addonChecking || url.isBlank()) return
-        if (addonConfigs.any { AddonClient.normalizeBase(it.baseUrl) == AddonClient.normalizeBase(url) }) {
-            addonError = "That addon is already added."
-            return
-        }
         addonChecking = true
         addonError = null
         settingsScope.launch {
-            AddonClient.fetchManifest(url)
-                .onSuccess { manifest ->
-                    val config = AddonConfig(
-                        name = nameOverride ?: manifest.name,
-                        baseUrl = AddonClient.normalizeBase(url),
-                        quality = manifest.defaultQuality,
-                        qualityKey = manifest.qualityKey,
-                        settings = manifest.settingsDefaults,
-                    )
-                    persistAddons(addonConfigs + config)
+            AddonClient.addSource(context, url, nameOverride)
+                .onSuccess {
+                    addonConfigs = AddonClient.loadConfigs(context)
                     showAddAddon = false
                     addonUrlInput = ""
                 }
                 .onFailure { error ->
-                    val message = error.message
-                    addonError = if (message.isNullOrBlank() || message.startsWith("HTTP")) {
-                        "Couldn't reach that addon. Check the URL and try again."
-                    } else {
-                        message
-                    }
+                    addonError = error.message ?: "Couldn't add that online source."
                 }
             addonChecking = false
         }
@@ -1846,21 +1785,18 @@ private fun SettingsScreen(
                     failed++
                     continue
                 }
-                val manifestResult = AddonClient.fetchManifest(candidate.baseUrl)
-                val manifest = manifestResult.getOrNull()
-                if (manifest == null) {
-                    android.util.Log.e("AddonImport", "manifest failed", manifestResult.exceptionOrNull())
-                    failed++
-                } else {
-                    existing += AddonConfig(
-                        name = candidate.name ?: manifest.name,
-                        baseUrl = candidate.baseUrl,
-                        quality = candidate.quality ?: manifest.defaultQuality,
-                        qualityKey = manifest.qualityKey,
-                        settings = manifest.settingsDefaults,
-                    )
-                    added++
-                }
+                val manifest = AddonClient.fetchManifest(candidate.baseUrl).getOrNull()
+                // Any online source is accepted: use its manifest when
+                // reachable, otherwise add it with a default name/quality.
+                existing += AddonConfig(
+                    name = candidate.name ?: manifest?.name
+                        ?: AddonClient.defaultSourceName(candidate.baseUrl),
+                    baseUrl = candidate.baseUrl,
+                    quality = candidate.quality ?: manifest?.defaultQuality ?: "lossless",
+                    qualityKey = manifest?.qualityKey ?: "quality",
+                    settings = manifest?.settingsDefaults ?: emptyMap(),
+                )
+                added++
             }
             persistAddons(existing)
             importSummary = when {
@@ -2243,7 +2179,7 @@ private fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    "ADD ADDON",
+                    "ADD SOURCE",
                     modifier = Modifier
                         .clip(RoundedCornerShape(18.dp))
                         .background(Lime)
@@ -2281,14 +2217,14 @@ private fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
                         Text(
-                            "Add addon",
+                            "Add online source",
                             color = Ink,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = BricolageGrotesque,
                         )
                         Text(
-                            "Paste a BitChord addon URL (its root or manifest.json). For Muzo Data, paste the URL from bitchord-addon.kouzu.in — it contains your API key.",
+                            "Paste a source URL (its root or manifest.json). Qobuz Hi-Fi and Monochrome FLAC can be added with their own URLs. For Muzo Data, paste the URL from bitchord-addon.kouzu.in — it contains your API key.",
                             modifier = Modifier.padding(top = 6.dp),
                             color = Muted,
                             fontSize = 12.sp,
@@ -2302,7 +2238,7 @@ private fun SettingsScreen(
                             },
                             modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
                             singleLine = true,
-                            label = { Text("Addon URL") },
+                            label = { Text("Source URL") },
                             isError = addonError != null,
                         )
                         if (addonError != null) {
@@ -2422,7 +2358,7 @@ private fun SearchField(
     val shape = RoundedCornerShape(18.dp)
     val borderColor by animateColorAsState(
         targetValue = if (focused) Ink else Rule,
-        animationSpec = tween(MotionDurations.Base),
+        animationSpec = motionStandardTween(200),
         label = "search border",
     )
     val fieldBrush = remember(palette.surface, palette.background) {
@@ -2959,7 +2895,11 @@ private fun LibraryScreen(
                         isCurrent = false,
                         isPlaying = false,
                         onClick = {
-                            onPlayOnlineQueue(displayedOnline.map { it.toAddonTrack() }, index, null)
+                            onPlayOnlineQueue(
+                                displayedOnline.map { it.toAddonTrack() },
+                                index,
+                                displayedOnline[index].videoId,
+                            )
                         },
                     )
                 }
@@ -3203,7 +3143,7 @@ private fun NowPlayingScreen(
     onToggleShuffle: () -> Unit,
     onToggleRepeat: () -> Unit,
     onPlayQueueTrack: (PlaybackTrack) -> Unit,
-    onSwitchSource: (Boolean) -> Unit = {},
+    onSwitchSource: (String) -> Unit = {},
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveQueueItem: (Int) -> Unit,
     active: Boolean = true,
@@ -3213,33 +3153,23 @@ private fun NowPlayingScreen(
     val Ink = uiPalette.foreground
     val Muted = uiPalette.muted
     val reduceMotion = LocalReduceMotion.current
-    // Disc morph: poster expands from / collapses into the nav disc (bottom-centre).
+    // Light open transition: the controls glide up a small distance in the
+    // draw phase. The poster and background appear at once, and closing is
+    // instant back to the section the user came from.
     var entered by remember { mutableStateOf(false) }
-    var collapsing by remember { mutableStateOf(false) }
-    var posterSwipeX by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) { entered = true }
-    val morphProgress by animateFloatAsState(
-        targetValue = if (entered && !collapsing) 1f else 0f,
-        animationSpec = if (reduceMotion) {
-            tween(0)
-        } else if (collapsing) {
-            tween(MotionDurations.Slow, easing = MotionExitEasing)
-        } else {
-            tween(MotionDurations.Slow, easing = MotionEnterEasing)
-        },
-        label = "disc morph",
+    val enterProgress by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (reduceMotion) 0 else 220,
+            easing = MotionStandardEasing,
+        ),
+        label = "player enter",
     )
+    val enterOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { 24.dp.toPx() }
+    var posterSwipeX by remember { mutableFloatStateOf(0f) }
     fun requestClose() {
-        if (!collapsing) collapsing = true
-    }
-    LaunchedEffect(collapsing) {
-        if (collapsing) {
-            delay(if (reduceMotion) 16 else 400)
-            onClose()
-        }
-    }
-    LaunchedEffect(active) {
-        if (active) collapsing = false
+        onClose()
     }
     var showQueue by remember { mutableStateOf(false) }
     var playerActionMessage by remember { mutableStateOf<String?>(null) }
@@ -3296,9 +3226,9 @@ private fun NowPlayingScreen(
         val current = track ?: return@LaunchedEffect
         if (!showLyrics || lyricsRequestedFor == current.id) return@LaunchedEffect
         lyricsRequestedFor = current.id
-        // Let the open morph finish before the lyrics list composes, so the
+        // Let the player screen settle before the lyrics list composes, so the
         // two first-frame costs don't stack into one long frame.
-        delay(450)
+        delay(250)
         if (track?.id != current.id) return@LaunchedEffect
         lyricsLoading = true
         lyricsData = LyricsRepository.load(playerContext, current.localTrack)
@@ -3342,20 +3272,15 @@ private fun NowPlayingScreen(
         AnimatedContent(
             targetState = track,
             modifier = Modifier.fillMaxSize().graphicsLayer {
-                val morphScale = 0.96f + 0.04f * morphProgress
-                scaleX = morphScale
-                scaleY = morphScale
-                transformOrigin = TransformOrigin(0.5f, 0.95f)
                 translationX = posterSwipeX
             },
             transitionSpec = {
                 if (reduceMotion) {
                     fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                 } else {
-                    (fadeIn(motionEnterTween(MotionDurations.Slow)) +
-                        scaleIn(initialScale = 0.97f, animationSpec = motionEnterTween(MotionDurations.Slow))) togetherWith
-                        (fadeOut(motionExitTween(MotionDurations.Base)) +
-                            scaleOut(targetScale = 0.98f, animationSpec = motionExitTween(MotionDurations.Base)))
+                    // Fade only: scaling a full-screen image is too heavy.
+                    fadeIn(tween(220, easing = MotionStandardEasing)) togetherWith
+                        fadeOut(tween(160, easing = MotionStandardEasing))
                 }
             },
             label = "fullscreen poster",
@@ -3383,10 +3308,8 @@ private fun NowPlayingScreen(
                 .align(Alignment.TopCenter)
                 .widthIn(max = 640.dp)
                 .fillMaxHeight()
-                // Translation only: animating alpha here forced a full-screen
-                // saveLayer raster of the scrolling column every frame.
                 .graphicsLayer {
-                    translationY = (1f - morphProgress) * 90f
+                    translationY = (1f - enterProgress) * enterOffsetPx
                 }
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 14.dp),
@@ -3519,10 +3442,10 @@ private fun NowPlayingScreen(
                         if (reduceMotion) {
                             fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                         } else {
-                            (fadeIn(motionEnterTween(MotionDurations.Slow)) +
-                                slideInVertically(motionEnterTween(MotionDurations.Slow)) { it / 2 }) togetherWith
-                                (fadeOut(motionExitTween(MotionDurations.Base)) +
-                                    slideOutVertically(motionExitTween(MotionDurations.Base)) { -it / 2 })
+                            (fadeIn(motionEnterTween(MotionDurations.Base)) +
+                                slideInVertically(motionEnterTween(MotionDurations.Base)) { it / 4 }) togetherWith
+                                (fadeOut(motionExitTween(MotionDurations.Exit)) +
+                                    slideOutVertically(motionExitTween(MotionDurations.Exit)) { -it / 4 })
                         }
                     },
                     label = "track title",
@@ -3579,20 +3502,56 @@ private fun NowPlayingScreen(
                     enabled = track != null,
                 )
             }
-            val currentUri = track?.localTrack?.uri
-            // Source switching is an online-only feature; local (offline)
-            // files play as-is with no FLAC/YouTube options.
-            val canSwitchSource = track != null &&
-                (currentUri?.scheme == "http" || currentUri?.scheme == "https")
+            val currentLocalTrack = track?.localTrack
+            val currentUri = currentLocalTrack?.uri
+            val isLocalFileNow = currentUri?.scheme == "content" || currentUri?.scheme == "file"
             val isYouTubeSource = currentUri?.host?.contains("googlevideo.com") == true
+            val addonSourceId = currentLocalTrack?.addonSourceId ?: currentLocalTrack?.pendingAddonSourceId
+            val onlineSourceName = when {
+                currentUri == null || isLocalFileNow -> null
+                isYouTubeSource -> "YouTube Music"
+                addonSourceId == "builtin:monochrome" -> "Monochrome"
+                addonSourceId == "builtin:qobuz" || addonSourceId == "builtin:qobuzdl" -> "Qobuz Hi-Fi"
+                addonSourceId != null -> "Online source"
+                currentUri.scheme == "http" || currentUri.scheme == "https" -> "Online source"
+                else -> null
+            }
             val formatLabel = currentFormat?.takeIf { it.isNotBlank() }
             val enhancing = enhanceState == AudioFidelity.ENHANCE_ENHANCING
-            if (formatLabel != null || enhancing) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    // Display only: source selection lives in the ⋮ menu.
+            // The matrix: after enhancing lands on Qobuz or Monochrome, show
+            // the online source and its format (e.g. "Qobuz Hi-Fi • FLAC •
+            // 24-bit • 48 kHz • 2.0").
+            val sourceChipText = when {
+                onlineSourceName == null -> null
+                formatLabel != null -> "$onlineSourceName • $formatLabel"
+                else -> onlineSourceName
+            }
+            // Reserved height: the chip appearing during "Enhancing Music"
+            // must never push the transport buttons up or down.
+            val chipKey = when {
+                enhancing && active -> "enhancing"
+                sourceChipText != null -> sourceChipText
+                else -> null
+            }
+            Box(
+                modifier = Modifier.fillMaxWidth().padding(top = 18.dp).height(32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                AnimatedContent(
+                    targetState = chipKey,
+                    transitionSpec = {
+                        if (reduceMotion) {
+                            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                        } else {
+                            (fadeIn(motionEnterTween(180)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = motionEnterTween(180))) togetherWith
+                                (fadeOut(motionExitTween(140)) +
+                                    scaleOut(targetScale = 0.96f, animationSpec = motionExitTween(140)))
+                        }.using(SizeTransform(clip = false))
+                    },
+                    label = "source chip",
+                ) { chip ->
+                if (chip == "enhancing") {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -3610,36 +3569,57 @@ private fun NowPlayingScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         MeloIcon(IconType.Disc, Modifier.size(14.dp), PlayerAccent)
-                        if (enhancing && active) {
-                            // Lightweight alpha shimmer; this transition only
-                            // exists while the player screen is composed.
-                            val shimmer = rememberInfiniteTransition(label = "enhance shimmer")
-                                .animateFloat(
-                                    initialValue = 0.55f,
-                                    targetValue = 1f,
-                                    animationSpec = infiniteRepeatable(
-                                        animation = tween(900),
-                                        repeatMode = RepeatMode.Reverse,
-                                    ),
-                                    label = "shimmer alpha",
-                                )
-                            Text(
-                                "Enhancing Music",
-                                color = PlayerForeground.copy(alpha = 0.88f * shimmer.value),
-                                fontSize = 10.sp,
-                                letterSpacing = 0.8.sp,
-                                fontWeight = FontWeight.Bold,
+                        // Lightweight alpha shimmer; this transition only
+                        // exists while the player screen is composed.
+                        val shimmer = rememberInfiniteTransition(label = "enhance shimmer")
+                            .animateFloat(
+                                initialValue = 0.55f,
+                                targetValue = 1f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(900),
+                                    repeatMode = RepeatMode.Reverse,
+                                ),
+                                label = "shimmer alpha",
                             )
-                        } else if (formatLabel != null) {
-                            Text(
-                                formatLabel,
-                                color = PlayerForeground.copy(alpha = 0.88f),
-                                fontSize = 10.sp,
-                                letterSpacing = 0.8.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
+                        Text(
+                            "Enhancing Music",
+                            modifier = Modifier.graphicsLayer { alpha = shimmer.value },
+                            color = PlayerForeground.copy(alpha = 0.88f),
+                            fontSize = 10.sp,
+                            letterSpacing = 0.8.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
+                } else if (chip != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        PlayerForeground.copy(alpha = 0.20f),
+                                        PlayerForeground.copy(alpha = 0.08f),
+                                    ),
+                                ),
+                            )
+                            .border(1.dp, PlayerForeground.copy(alpha = 0.20f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MeloIcon(IconType.Disc, Modifier.size(14.dp), PlayerAccent)
+                        Text(
+                            chip,
+                            modifier = Modifier.widthIn(max = 300.dp),
+                            color = PlayerForeground.copy(alpha = 0.88f),
+                            fontSize = 10.sp,
+                            letterSpacing = 0.8.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 }
             }
             Spacer(Modifier.height(26.dp))
@@ -3661,7 +3641,7 @@ private fun NowPlayingScreen(
                 Text(it, modifier = Modifier.padding(top = 8.dp), color = PlayerForeground, fontSize = 12.sp)
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 28.dp, start = 4.dp, end = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 20.dp, start = 4.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -3756,6 +3736,11 @@ private fun NowPlayingScreen(
         )
     }
 
+    val menuScrimAlpha by animateFloatAsState(
+        targetValue = if (showPlayerMenu) 1f else 0f,
+        animationSpec = tween(if (reduceMotion) 0 else 180, easing = MotionStandardEasing),
+        label = "menu scrim",
+    )
     if (showPlayerMenu) {
         val menuUri = track?.localTrack?.uri
         val menuCanSwitch = track != null &&
@@ -3873,6 +3858,7 @@ private fun NowPlayingScreen(
             }
         }
     }
+
 
     if (showQueue) {
         Dialog(onDismissRequest = { showQueue = false }) {
@@ -4053,7 +4039,8 @@ private fun NowPlayingScreen(
                                                     )
                                                     isCurrent -> Brush.verticalGradient(
                                                         listOf(
-                                                            Lime.copy(alpha = 0.16f),
+                                                            // Opaque so the swipe "REMOVE" backdrop never shows through.
+                                                            uiPalette.background.mixedWith(Lime, 0.16f),
                                                             uiPalette.surface.mixedWith(uiPalette.background, 0.4f),
                                                         ),
                                                     )
@@ -4116,7 +4103,7 @@ private fun NowPlayingScreen(
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
                                                     item.title,
-                                                    modifier = Modifier.weight(1f, fill = false),
+                                                    modifier = Modifier.weight(1f),
                                                     color = Ink,
                                                     fontSize = 14.sp,
                                                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
@@ -4127,7 +4114,7 @@ private fun NowPlayingScreen(
                                                 if (isCurrent) {
                                                     Text(
                                                         "PLAYING",
-                                                        modifier = Modifier.padding(start = 8.dp)
+                                                        modifier = Modifier.padding(start = 6.dp)
                                                             .clip(RoundedCornerShape(999.dp))
                                                             .background(Brush.verticalGradient(listOf(Lime, LimeDeep)))
                                                             .padding(horizontal = 7.dp, vertical = 2.dp),
@@ -4343,7 +4330,12 @@ private fun AudioFidelityControlsSection() {
     fun selectOutputDevice(device: AudioDeviceInfo?) {
         selectedDeviceType = device?.type ?: -1
         selectedDeviceName = device?.productName?.toString()
-        val editor = fidelityPrefs.edit().putInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, selectedDeviceType)
+        // Picking a specific device forces it ("exact" mode); picking
+        // System default returns to auto-detect ("standard" mode).
+        outputMode = if (device == null) "standard" else "exact"
+        val editor = fidelityPrefs.edit()
+            .putInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, selectedDeviceType)
+            .putString(AudioFidelity.KEY_OUTPUT_MODE, outputMode)
         if (selectedDeviceName != null) {
             editor.putString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, selectedDeviceName)
         } else {
@@ -4875,7 +4867,7 @@ private fun SourceSegmentButton(
 @Composable
 private fun PlayerInfoDialog(
     track: PlaybackTrack?,
-    onSwitchSource: (Boolean) -> Unit,
+    onSwitchSource: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalMeloPalette.current
@@ -4885,17 +4877,23 @@ private fun PlayerInfoDialog(
     val fidelityPrefs = remember {
         context.getSharedPreferences(AudioFidelity.PREFS_NAME, android.content.Context.MODE_PRIVATE)
     }
-    var audioInfo by remember { mutableStateOf(readAudioInfo(fidelityPrefs)) }
-    var eqPreset by remember {
-        mutableStateOf(fidelityPrefs.getString(AudioFidelity.KEY_EQ_PRESET, "Flat") ?: "Flat")
+    var sourceConfigs by remember { mutableStateOf<List<AddonConfig>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        sourceConfigs = withContext(Dispatchers.IO) { AddonClient.loadConfigs(context) }
     }
+    val dialogScope = rememberCoroutineScope()
+    var showAddSource by remember { mutableStateOf(false) }
+    var newSourceUrl by remember { mutableStateOf("") }
+    var addingSource by remember { mutableStateOf(false) }
+    var addSourceError by remember { mutableStateOf<String?>(null) }
+    var addSourceMessage by remember { mutableStateOf<String?>(null) }
+        var audioInfo by remember { mutableStateOf(readAudioInfo(fidelityPrefs)) }
     var formatLabel by remember {
         mutableStateOf(fidelityPrefs.getString(AudioFidelity.KEY_CURRENT_FORMAT, null).orEmpty())
     }
     DisposableEffect(fidelityPrefs) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
             audioInfo = readAudioInfo(fidelityPrefs)
-            eqPreset = fidelityPrefs.getString(AudioFidelity.KEY_EQ_PRESET, "Flat") ?: "Flat"
             formatLabel = fidelityPrefs.getString(AudioFidelity.KEY_CURRENT_FORMAT, null).orEmpty()
         }
         fidelityPrefs.registerOnSharedPreferenceChangeListener(listener)
@@ -4949,74 +4947,219 @@ private fun PlayerInfoDialog(
         else -> "No (${encodingLabel(audioInfo.inputEncoding)} → ${encodingLabel(audioInfo.outputEncoding)})"
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().heightIn(max = 680.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = palette.surface.copy(alpha = 1f),
+        Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.BottomCenter,
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp).verticalScroll(rememberScrollState()),
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.88f),
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = palette.surface.copy(alpha = 1f),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Source & Audio",
-                        modifier = Modifier.weight(1f),
-                        color = Ink,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = DmSans,
-                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                ) {
                     Box(
-                        modifier = Modifier.size(48.dp).clickable(onClick = onDismiss),
-                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .width(44.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.rule),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("DONE", color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "SOURCE & AUDIO",
+                                color = palette.muted,
+                                fontSize = 10.sp,
+                                letterSpacing = 1.4.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                "Source & Audio",
+                                modifier = Modifier.padding(top = 2.dp),
+                                color = Ink,
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = DmSans,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Brush.verticalGradient(listOf(Lime, LimeDeep)))
+                                .clickable(onClick = onDismiss)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                "DONE",
+                                color = Color(0xFF111111),
+                                fontSize = 11.sp,
+                                letterSpacing = 0.8.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                     }
-                }
 
                 PlayerInfoBox("SOURCE") {
-                    val uri = track?.localTrack?.uri
+                    val localTrack = track?.localTrack
+                    val uri = localTrack?.uri
+                    val isLocalFile = uri?.scheme == "content" || uri?.scheme == "file"
                     val canSwitch = uri?.scheme == "http" || uri?.scheme == "https"
                     val isYouTube = uri?.host?.contains("googlevideo.com") == true
+                    val currentAddonId = localTrack?.addonSourceId
+                        ?: localTrack?.pendingAddonSourceId
                     if (canSwitch) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth().padding(bottom = MeloSpacing.md),
-                            horizontalArrangement = Arrangement.spacedBy(MeloSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            SourceSegmentButton(
-                                text = "FLAC",
-                                selected = !isYouTube,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                onSwitchSource(true)
-                                onDismiss()
-                            }
                             SourceSegmentButton(
                                 text = "YouTube Music",
                                 selected = isYouTube,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                onSwitchSource(false)
+                                onSwitchSource("yt")
                                 onDismiss()
                             }
+                            sourceConfigs.filter { it.enabled }.forEach { config ->
+                                SourceSegmentButton(
+                                    text = config.name,
+                                    selected = !isYouTube && currentAddonId == config.id,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    onSwitchSource(config.id)
+                                    onDismiss()
+                                }
+                            }
+                            Text(
+                                "Automatic enhancing stays on. Pick a source here to switch this song by hand.",
+                                color = Muted,
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
+                            )
                         }
                     }
                     val sourceLabel = when {
-                        uri?.scheme == "content" || uri?.scheme == "file" -> "Local file (offline)"
-                        uri?.host?.contains("googlevideo.com") == true -> "YouTube Music"
-                        track?.localTrack?.addonSourceId == "builtin:monochrome" -> "Monochrome FLAC"
-                        track?.localTrack?.addonSourceId == "builtin:qobuz" ||
-                            track?.localTrack?.addonSourceId == "builtin:qobuzdl" -> "Qobuz Hi-Fi"
+                        isLocalFile -> "Local file (offline)"
+                        isYouTube -> "YouTube Music"
+                        currentAddonId != null ->
+                            sourceConfigs.firstOrNull { it.id == currentAddonId }?.name
+                                ?: when (currentAddonId) {
+                                    "builtin:monochrome" -> "Monochrome"
+                                    "builtin:qobuz", "builtin:qobuzdl" -> "Qobuz Hi-Fi"
+                                    else -> "Online source"
+                                }
                         uri?.scheme == "http" || uri?.scheme == "https" -> "Online source"
                         else -> "—"
                     }
                     AudioInfoRow("Source", sourceLabel)
                     AudioInfoRow("Format", formatLabel.ifBlank { "—" })
                     track?.title?.takeIf { it.isNotBlank() }?.let { AudioInfoRow("Track", it) }
+                    run {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "ADD ONLINE SOURCE",
+                                modifier = Modifier.weight(1f).clickable {
+                                    showAddSource = !showAddSource
+                                    addSourceError = null
+                                    addSourceMessage = null
+                                },
+                                color = Ink,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                if (showAddSource) "CLOSE" else "OPEN",
+                                modifier = Modifier.clickable { showAddSource = !showAddSource },
+                                color = Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        if (showAddSource) {
+                            androidx.compose.material3.OutlinedTextField(
+                                value = newSourceUrl,
+                                onValueChange = {
+                                    newSourceUrl = it
+                                    addSourceError = null
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                singleLine = true,
+                                label = { Text("Online source URL") },
+                                isError = addSourceError != null,
+                            )
+                            addSourceError?.let {
+                                Text(
+                                    it,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                    color = Color(0xFF9B2E1E),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(
+                                if (addingSource) "ADDING…" else "ADD SOURCE",
+                                modifier = Modifier
+                                    .padding(top = 8.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Lime)
+                                    .clickable(enabled = !addingSource && newSourceUrl.isNotBlank()) {
+                                        val url = newSourceUrl
+                                        addingSource = true
+                                        addSourceError = null
+                                        addSourceMessage = null
+                                        dialogScope.launch {
+                                            AddonClient.addSource(context, url)
+                                                .onSuccess { config ->
+                                                    sourceConfigs = withContext(Dispatchers.IO) {
+                                                        AddonClient.loadConfigs(context)
+                                                    }
+                                                    addSourceMessage = "Added ${config.name}. It is ready above."
+                                                    newSourceUrl = ""
+                                                    showAddSource = false
+                                                }
+                                                .onFailure { error ->
+                                                    addSourceError = error.message
+                                                        ?: "Couldn't add that online source."
+                                                }
+                                            addingSource = false
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                color = Color(0xFF111111),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        addSourceMessage?.let {
+                            Text(
+                                it,
+                                modifier = Modifier.padding(top = 6.dp),
+                                color = Color(0xFF28785F),
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                    // Add-source stays reachable for local playback too.
                 }
 
-                PlayerInfoBox("DECODER") {
+                                PlayerInfoBox("DECODER") {
                     AudioInfoRow("Decoder Name", audioInfo.decoderName ?: "—")
                     AudioInfoRow(
                         "Format",
@@ -5028,7 +5171,6 @@ private fun PlayerInfoDialog(
                     AudioInfoRow("PCM Format", encodingLabel(audioInfo.outputEncoding))
                     AudioInfoRow("Sample Rate", sampleRateLabel(displayRate))
                     AudioInfoRow("Gain", "Off")
-                    AudioInfoRow("EQ Preset", eqPreset)
                     AudioInfoRow("Buffers", bufferText)
                     AudioInfoRow("Output API", "AudioTrack")
                     AudioInfoRow("Bit-exact to AudioTrack", bitExactText)
@@ -5076,10 +5218,11 @@ private fun PlayerInfoDialog(
                             color = Muted,
                             fontSize = 10.sp,
                         )
-                    }
+                                        }
                 }
             }
         }
+    }
     }
 }
 
@@ -5111,15 +5254,10 @@ private fun SyncedLyricsList(
         AnimatedContent(
             targetState = displayIndex,
             transitionSpec = {
-                val lyricEasing = CubicBezierEasing(0.41f, 0f, 0.12f, 0.99f)
-                (fadeIn(tween(400, easing = lyricEasing)) +
-                    slideInVertically(tween(400, easing = lyricEasing)) { it / 4 } +
-                    scaleIn(
-                        initialScale = 0.96f,
-                        animationSpec = tween(400, easing = lyricEasing),
-                        transformOrigin = TransformOrigin(0f, 0.5f),
-                    )) togetherWith
-                    (fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it / 4 })
+                (fadeIn(motionEnterTween(MotionDurations.Base)) +
+                    slideInVertically(motionEnterTween(MotionDurations.Base)) { it / 5 }) togetherWith
+                    (fadeOut(motionExitTween(MotionDurations.Exit)) +
+                        slideOutVertically(motionExitTween(MotionDurations.Exit)) { -it / 5 })
             },
             label = "lyric line",
         ) { index ->
@@ -5314,8 +5452,10 @@ private fun FloatingNavigation(
     ) {
         AnimatedVisibility(
             visible = miniPlayerVisible,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
+            enter = fadeIn(tween(180, easing = MotionStandardEasing)) +
+                expandVertically(motionEnterTween(220), expandFrom = Alignment.Bottom),
+            exit = fadeOut(tween(120, easing = MotionStandardEasing)) +
+                shrinkVertically(motionExitTween(160), shrinkTowards = Alignment.Bottom),
         ) {
             currentTrack?.let { track ->
                 MiniPlayer(
@@ -5370,7 +5510,17 @@ private fun MiniPlayer(
 ) {
     val palette = LocalMeloPalette.current
     val hapticFeedback = LocalHapticFeedback.current
+    val reduceMotion = LocalReduceMotion.current
+    val scope = rememberCoroutineScope()
     var dragOffset by remember(track.id) { mutableFloatStateOf(0f) }
+    var settleJob by remember(track.id) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val settleSpec = if (reduceMotion) tween(0) else motionSpring<Float>()
+    fun settleBack() {
+        settleJob = scope.launch {
+            val anim = Animatable(dragOffset)
+            anim.animateTo(0f, settleSpec) { dragOffset = value }
+        }
+    }
     val cardShape = RoundedCornerShape(22.dp)
     val cardBrush = remember(palette.navSurface) {
         Brush.verticalGradient(
@@ -5393,14 +5543,15 @@ private fun MiniPlayer(
             .clickable(onClick = onClick)
             .pointerInput(track.id) {
                 detectVerticalDragGestures(
+                    onDragStart = { settleJob?.cancel() },
                     onDragEnd = {
                         when {
                             dragOffset < -110f -> onClick()
                             dragOffset > 110f -> onDismiss()
                         }
-                        dragOffset = 0f
+                        settleBack()
                     },
-                    onDragCancel = { dragOffset = 0f },
+                    onDragCancel = { settleBack() },
                 ) { change, dragAmount ->
                     change.consume()
                     dragOffset = (dragOffset + dragAmount).coerceIn(-280f, 280f)
@@ -5498,7 +5649,27 @@ private fun PlayerNavButton(
     // No continuous disc-frame loop while local/offline audio is playing:
     // a static disc is cheaper than a 20fps invalidation and the poster/queue
     // remain the visual focus. Paused/open states also need no redraw loop.
-    val rotation = 0f
+    // The disc spins while music plays (12s per turn) and stops when paused.
+    // Frame-driven angle: the disc keeps its position when paused and resumes
+    // smoothly, instead of snapping back to 0. 30 deg/s = one turn per 12s.
+    // The angle is read inside graphicsLayer (draw phase), so the spin never
+    // recomposes the button. Updates are capped near 30 fps to save battery.
+    var angle by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(isPlaying, reduceMotion, track?.id) {
+        if (track?.id != null) angle = 0f
+        if (!isPlaying || reduceMotion) return@LaunchedEffect
+        var last = 0L
+        while (true) {
+            val now = withFrameMillis { it }
+            if (last == 0L) {
+                last = now
+            } else if (now - last >= 32L) {
+                val dt = (now - last) / 1000f
+                angle = (angle + dt * 30f) % 360f
+                last = now
+            }
+        }
+    }
     val label = if (track == null) {
         "Open music player"
     } else {
@@ -5530,7 +5701,7 @@ private fun PlayerNavButton(
                     .build(),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize().graphicsLayer {
-                    rotationZ = rotation
+                    rotationZ = angle
                 },
                 contentScale = ContentScale.Crop,
             )
@@ -5608,7 +5779,8 @@ private fun ActionIcon(
                     if (reduceMotion) {
                         fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                     } else {
-                        fadeIn(tween(160)) togetherWith fadeOut(tween(140))
+                        fadeIn(tween(160, easing = MotionStandardEasing)) togetherWith
+                            fadeOut(tween(120, easing = MotionStandardEasing))
                     }
                 },
                 label = "play pause icon",

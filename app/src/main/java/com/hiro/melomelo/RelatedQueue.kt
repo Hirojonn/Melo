@@ -27,6 +27,7 @@ internal object RelatedQueue {
         limit: Int = 60,
         engagement: Map<String, Engagement> = emptyMap(),
         nowMs: Long = System.currentTimeMillis(),
+        taste: TasteSnapshot? = null,
     ): List<Track> {
         if (pool.size <= 1) return listOf(start)
         val startTitleTokens = tokens(start.title)
@@ -45,6 +46,8 @@ internal object RelatedQueue {
                     SmartQueue.engagementFor(track, engagement),
                     nowMs,
                 )
+                // Genre taste: a Pop-heavy history keeps queueing Pop.
+                score += taste?.candidateBoost(track.title, track.artist) ?: 0
                 track to score
             }
             .sortedByDescending { it.second }

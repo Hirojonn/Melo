@@ -75,7 +75,7 @@ internal data class AddonStream(
 internal object AddonClient {
     private const val PREFS_NAME = "melo_addons"
     private const val KEY_SOURCES = "sources"
-    private const val KEY_BUILTINS_SEEDED = "builtins_seeded_v3"
+    private const val KEY_BUILTINS_SEEDED = "builtins_seeded_v4"
     private const val TIMEOUT_MS = 15_000
 
     @Volatile private var appContextRef: Context? = null
@@ -92,15 +92,17 @@ internal object AddonClient {
      * to the YouTube stream rather than failing playback.
      */
     val BUILT_IN_CONFIGS: List<AddonConfig> = listOf(
-        AddonConfig(
-            id = "builtin:monochrome",
-            name = "Monochrome FLAC",
-            baseUrl = "https://conductor.monochrome.st",
-        ),
+        // Qobuz Hi-Fi first: it needs no session or token, so it answers
+        // fastest and most reliably. Monochrome follows as the second source.
         AddonConfig(
             id = "builtin:qobuz",
             name = "Qobuz Hi-Fi",
             baseUrl = "https://arcod.xyz",
+        ),
+        AddonConfig(
+            id = "builtin:monochrome",
+            name = "Monochrome",
+            baseUrl = "https://conductor.monochrome.st",
         ),
     )
 
@@ -150,14 +152,72 @@ internal object AddonClient {
             }.getOrDefault(emptyList())
         }
         if (prefs.getBoolean(KEY_BUILTINS_SEEDED, false)) return stored
-        // One-time seed (v2): Monochrome + Qobuz-DL first; legacy built-ins
-        // from the v1 seed are purged, user-added addons keep their place.
+        // One-time seed (v4): Qobuz Hi-Fi + Monochrome FLAC first; legacy
+        // built-ins are purged, user-added addons keep their place.
         val builtinIds = BUILT_IN_CONFIGS.map { it.id }.toSet()
         val merged = BUILT_IN_CONFIGS +
             stored.filterNot { it.id in builtinIds || it.id in LEGACY_BUILTIN_IDS }
         saveConfigs(context, merged)
         prefs.edit().putBoolean(KEY_BUILTINS_SEEDED, true).apply()
         return merged
+    }
+
+    /**
+     * Adds one online source from a user-entered URL and persists it.
+     *
+     * Built-in sources (Qobuz Hi-Fi, Monochrome FLAC) are native code, so
+     * their URLs are recognised and re-added with their fixed identity even
+     * though their servers do not serve a BitChord manifest. Other sources
+     * use their manifest when reachable and still get added with a default
+     * name/quality when the manifest is missing, so any online source can be
+     * added.
+     */
+    suspend fun addSource(
+        context: Context,
+        rawUrl: String,
+        nameOverride: String? = null,
+    ): Result<AddonConfig> = runCatching {
+        val url = normalizeBase(rawUrl)
+        require(url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            "Enter a valid http(s) source URL."
+        }
+        val existing = loadConfigs(context)
+        val builtin = BUILT_IN_CONFIGS.firstOrNull {
+            normalizeBase(it.baseUrl).equals(url, ignoreCase = true)
+        }
+        if (builtin != null) {
+            if (existing.any { it.id == builtin.id || normalizeBase(it.baseUrl).equals(url, ignoreCase = true) }) {
+                error("That online source is already added.")
+            }
+            val config = builtin.copy(
+                name = nameOverride?.takeIf { it.isNotBlank() } ?: builtin.name,
+                enabled = true,
+            )
+            saveConfigs(context, existing + config)
+            return@runCatching config
+        }
+        if (existing.any { normalizeBase(it.baseUrl).equals(url, ignoreCase = true) }) {
+            error("That online source is already added.")
+        }
+        val manifest = fetchManifest(url).getOrNull()
+        val config = AddonConfig(
+            name = nameOverride?.takeIf { it.isNotBlank() } ?: manifest?.name ?: defaultSourceName(url),
+            baseUrl = url,
+            quality = manifest?.defaultQuality ?: "lossless",
+            qualityKey = manifest?.qualityKey ?: "quality",
+            settings = manifest?.settingsDefaults ?: emptyMap(),
+        )
+        saveConfigs(context, existing + config)
+        config
+    }
+
+    /** Friendly fallback name from a source URL's host (e.g. "Muzo"). */
+    fun defaultSourceName(baseUrl: String): String {
+        val host = runCatching { URL(baseUrl).host }.getOrNull()
+            ?.removePrefix("www.")
+            ?: baseUrl
+        val label = host.substringBefore('.').replace('-', ' ').trim()
+        return label.replaceFirstChar { it.uppercase() }.ifBlank { "Online source" }
     }
 
     fun saveConfigs(context: Context, configs: List<AddonConfig>) {

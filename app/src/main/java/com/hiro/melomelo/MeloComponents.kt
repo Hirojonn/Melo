@@ -1,5 +1,6 @@
 package com.hiro.melomelo
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -168,26 +169,38 @@ internal fun MeloChip(text: String, selected: Boolean, onClick: () -> Unit) {
     val palette = LocalMeloPalette.current
     val pressSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(MeloRadius.pill)
+    val chipSpec = motionStandardTween<Color>(180)
+    val bgTop by animateColorAsState(
+        if (selected) palette.foreground else palette.surface,
+        chipSpec,
+        label = "chip bg top",
+    )
+    val bgBottom by animateColorAsState(
+        if (selected) palette.foreground.copy(alpha = 0.88f) else palette.surface.mixedWith(palette.background, 0.28f),
+        chipSpec,
+        label = "chip bg bottom",
+    )
+    val borderColor by animateColorAsState(
+        if (selected) palette.foreground.copy(alpha = 0.9f) else palette.rule.copy(alpha = 0.9f),
+        chipSpec,
+        label = "chip border",
+    )
+    val textColor by animateColorAsState(
+        if (selected) palette.background else palette.foreground,
+        chipSpec,
+        label = "chip text",
+    )
+    val chipBrush = remember(bgTop, bgBottom) { Brush.verticalGradient(listOf(bgTop, bgBottom)) }
     Text(
         text,
         modifier = Modifier
             .pressScale(pressSource)
             .clip(shape)
-            .background(
-                if (selected) {
-                    Brush.verticalGradient(listOf(palette.foreground, palette.foreground.copy(alpha = 0.88f)))
-                } else {
-                    Brush.verticalGradient(listOf(palette.surface, palette.surface.mixedWith(palette.background, 0.28f)))
-                },
-            )
-            .border(
-                1.dp,
-                if (selected) palette.foreground.copy(alpha = 0.9f) else palette.rule.copy(alpha = 0.9f),
-                shape,
-            )
+            .background(chipBrush)
+            .border(1.dp, borderColor, shape)
             .clickable(interactionSource = pressSource, indication = null, onClick = onClick)
             .padding(horizontal = MeloSpacing.lg, vertical = MeloSpacing.sm),
-        color = if (selected) palette.background else palette.foreground,
+        color = textColor,
         fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
         fontFamily = DmSans,

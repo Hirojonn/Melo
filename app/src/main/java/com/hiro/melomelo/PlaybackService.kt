@@ -66,6 +66,7 @@ internal object AudioFidelity {
     const val KEY_OUTPUT_ENCODING = "audio_output_encoding"
     const val KEY_OUTPUT_RATE = "audio_output_rate"
     const val KEY_OUTPUT_CHANNELS = "audio_output_channels"
+    const val KEY_PLAYER_VOLUME = "player_volume"
     const val LOAD_MIN_BUFFER_MS = 15000
     const val LOAD_MAX_BUFFER_MS = 50000
     val PRESETS = listOf("Flat", "Bass", "Vocal", "Treble", "Dance")
@@ -201,6 +202,9 @@ class PlaybackService : MediaSessionService() {
         if (key == null || key == AudioFidelity.KEY_EQ_PRESET || key == AudioFidelity.KEY_BASS_BOOST) {
             applyFidelity()
         }
+        if (key == AudioFidelity.KEY_PLAYER_VOLUME) {
+            (mediaSession?.player as? ExoPlayer)?.volume = userVolume()
+        }
         if (
             key == null ||
             key == AudioFidelity.KEY_OUTPUT_DEVICE_TYPE ||
@@ -248,6 +252,10 @@ class PlaybackService : MediaSessionService() {
         val editor = preferences.edit().putString(AudioFidelity.KEY_ENHANCE_STATE, state)
         if (!formatLabel.isNullOrBlank()) {
             editor.putString(AudioFidelity.KEY_CURRENT_FORMAT, formatLabel)
+        } else if (state == AudioFidelity.ENHANCE_ORIGINAL) {
+            // Track change back to the original source: never show the old
+            // lossless format label on the next YouTube track.
+            editor.remove(AudioFidelity.KEY_CURRENT_FORMAT)
         }
         editor.apply()
     }
@@ -364,6 +372,7 @@ class PlaybackService : MediaSessionService() {
                 .also { created ->
                     created.addListener(playerListener)
                     created.addAnalyticsListener(analyticsListener)
+                    created.volume = userVolume()
                 }
         }
         val player = createPlayer!!.invoke()
@@ -395,7 +404,7 @@ class PlaybackService : MediaSessionService() {
      */
     private suspend fun crossfadePollLoop() {
         while (true) {
-            kotlinx.coroutines.delay(150)
+            kotlinx.coroutines.delay(400)
             if (swapping) continue
             val session = mediaSession ?: continue
             val active = session.player as? ExoPlayer ?: continue
@@ -461,6 +470,7 @@ class PlaybackService : MediaSessionService() {
             nextPlayer.setAudioAttributes(AudioAttributes.DEFAULT, false)
             nextPlayer.repeatMode = active.repeatMode
             nextPlayer.shuffleModeEnabled = false
+            val baseVolume = userVolume()
             nextPlayer.setMediaItems(items, nextIndex, 0L)
             nextPlayer.volume = 0f
             nextPlayer.prepare()
@@ -487,7 +497,7 @@ class PlaybackService : MediaSessionService() {
                 crossfadeFailedKey = key
                 nextPlayer.stop()
                 nextPlayer.clearMediaItems()
-                nextPlayer.volume = 1f
+                nextPlayer.volume = baseVolume
                 return
             }
 
@@ -497,7 +507,7 @@ class PlaybackService : MediaSessionService() {
                 crossfadeFailedKey = key
                 nextPlayer.stop()
                 nextPlayer.clearMediaItems()
-                nextPlayer.volume = 1f
+                nextPlayer.volume = baseVolume
                 return
             }
             nextPlayer.play()
@@ -507,27 +517,27 @@ class PlaybackService : MediaSessionService() {
                 if (session.player !== active || !active.isPlaying) {
                     // Paused or disrupted mid-fade: restore cleanly and let
                     // normal playback/gapless take over.
-                    active.volume = 1f
+                    active.volume = baseVolume
                     nextPlayer.stop()
                     nextPlayer.clearMediaItems()
-                    nextPlayer.volume = 1f
+                    nextPlayer.volume = baseVolume
                     crossfadeFailedKey = key
                     return
                 }
                 val angle = (step.toFloat() / steps) * (Math.PI / 2).toFloat()
-                active.volume = kotlin.math.cos(angle.toDouble()).toFloat()
-                nextPlayer.volume = kotlin.math.sin(angle.toDouble()).toFloat()
+                active.volume = baseVolume * kotlin.math.cos(angle.toDouble()).toFloat()
+                nextPlayer.volume = baseVolume * kotlin.math.sin(angle.toDouble()).toFloat()
                 kotlinx.coroutines.delay(stepDelayMs)
             }
             active.volume = 0f
-            nextPlayer.volume = 1f
+            nextPlayer.volume = baseVolume
             nextPlayer.setAudioAttributes(AudioAttributes.DEFAULT, true)
             session.setPlayer(nextPlayer)
             handedOff = true
             standby = null
             active.stop()
             active.clearMediaItems()
-            active.volume = 1f
+            active.volume = baseVolume
             standbyPlayer = active
             crossfadeDoneKey = key
             applyFidelity()
@@ -541,13 +551,13 @@ class PlaybackService : MediaSessionService() {
             android.util.Log.d("Crossfade", "track crossfade failed: ${error.message}")
             crossfadeFailedKey = key
             if (!handedOff && session.player === active) {
-                runCatching { active.volume = 1f }
+                runCatching { active.volume = userVolume() }
             }
             standby?.let { parked ->
                 runCatching {
                     parked.stop()
                     parked.clearMediaItems()
-                    parked.volume = 1f
+                    parked.volume = userVolume()
                 }
             }
         } finally {
@@ -649,14 +659,27 @@ class PlaybackService : MediaSessionService() {
             if (next.playbackState != Player.STATE_READY) return false
             if (stale() || !old.playWhenReady) return false
 
-            next.playWhenReady = true
-            for (step in 0..12) {
+            val baseVolume = userVolume()
+            // Fade the current source out first while the new one stays
+            // muted, so both songs are never heard at the same time.
+            for (step in 1..10) {
                 if (stale() || !old.playWhenReady) return false
-                val angle = step / 12.0 * Math.PI / 2
-                old.volume = kotlin.math.cos(angle).toFloat()
-                next.volume = kotlin.math.sin(angle).toFloat()
-                kotlinx.coroutines.delay(30)
+                old.volume = baseVolume * (1f - step / 10f)
+                kotlinx.coroutines.delay(20)
             }
+            old.volume = 0f
+            if (stale() || !old.playWhenReady) return false
+            // Start the new source muted, hand over, then fade it in.
+            next.volume = 0f
+            next.playWhenReady = true
+            kotlinx.coroutines.delay(60)
+            if (stale() || !old.playWhenReady) return false
+            for (step in 1..10) {
+                if (stale() || !old.playWhenReady) return false
+                next.volume = baseVolume * (step / 10f)
+                kotlinx.coroutines.delay(20)
+            }
+            next.volume = baseVolume
             if (stale() || old.mediaItemCount != next.mediaItemCount) return false
 
             // Pick up anything prefetched while we were preparing
@@ -667,7 +690,7 @@ class PlaybackService : MediaSessionService() {
             next.shuffleModeEnabled = old.shuffleModeEnabled
             next.playbackParameters = old.playbackParameters
             next.playWhenReady = old.playWhenReady
-            next.volume = 1f
+            next.volume = baseVolume
             next.setAudioAttributes(AudioAttributes.DEFAULT, true)
             swapTransitionPending = true
             session.setPlayer(next)
@@ -677,6 +700,12 @@ class PlaybackService : MediaSessionService() {
             standbyPlayer = old
             applyFidelity()
             applyOutputDevice()
+            // Wait briefly for the decoder to expose its output format so the
+            // status badge shows full details instead of just the source name.
+            val formatDeadline = System.currentTimeMillis() + 2000
+            while (next.audioFormat == null && System.currentTimeMillis() < formatDeadline) {
+                kotlinx.coroutines.delay(50)
+            }
             writeEnhanceState(
                 AudioFidelity.ENHANCE_ENHANCED,
                 formatLabelFor(next, enhanced = true),
@@ -693,9 +722,10 @@ class PlaybackService : MediaSessionService() {
             android.util.Log.d("Upgrade", "standby swap failed: ${error.message}")
         } finally {
             if (!done) {
-                active?.volume = 1f
+                active?.volume = userVolume()
                 standby?.stop()
                 standby?.clearMediaItems()
+                standby?.volume = userVolume()
                 // Never leave the label stuck on Enhancing after an abort.
                 writeEnhanceState(
                     AudioFidelity.ENHANCE_ORIGINAL,
@@ -741,6 +771,9 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
+    private fun userVolume(): Float =
+        preferences.getFloat(AudioFidelity.KEY_PLAYER_VOLUME, 1f).coerceIn(0f, 1f)
+
     private fun applyOutputDevice() {
         val exoPlayer = mediaSession?.player as? ExoPlayer ?: return
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -758,14 +791,33 @@ class PlaybackService : MediaSessionService() {
         }
         val usbDevice = outputs.firstOrNull(::isUsb)
         val mode = preferences.getString(AudioFidelity.KEY_OUTPUT_MODE, "standard") ?: "standard"
+        // Auto mode follows the hardware: a connected USB DAC is picked
+        // automatically (also right after it is plugged in), otherwise the
+        // system routes to wired/Bluetooth/speaker. A manual pick is only
+        // forced in "exact" mode.
         val device: AudioDeviceInfo? = when (mode) {
             "usb" -> usbDevice ?: picked
             "exact" -> picked ?: usbDevice
-            else -> picked
+            else -> usbDevice
         }
         outputIsUsb = device?.let(::isUsb) == true
         externalAudioConnected = hasExternalAudioOutput()
         exoPlayer.setPreferredAudioDevice(device)
+        // Publish the auto-detected output so the UI shows the real device.
+        // Skipped in "exact" mode so a manual pick is never overwritten.
+        if (mode != "exact") {
+            val detectedType = device?.type ?: -1
+            val detectedName = device?.productName?.toString()
+            if (preferences.getInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, -1) != detectedType ||
+                preferences.getString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, null) != detectedName
+            ) {
+                val editor = preferences.edit()
+                    .putInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, detectedType)
+                if (detectedName != null) editor.putString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, detectedName)
+                else editor.remove(AudioFidelity.KEY_OUTPUT_DEVICE_NAME)
+                editor.apply()
+            }
+        }
     }
 
     /**

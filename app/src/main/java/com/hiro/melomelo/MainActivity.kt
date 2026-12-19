@@ -51,24 +51,8 @@ class MainActivity : ComponentActivity() {
                 }
                 .build(),
         )
-        if (BuildConfig.DEBUG) {
-            // Debug-only: log disk/network on the main thread and common leaks.
-            StrictMode.setThreadPolicy(
-                StrictMode.ThreadPolicy.Builder()
-                    .detectDiskReads()
-                    .detectDiskWrites()
-                    .detectNetwork()
-                    .penaltyLog()
-                    .build(),
-            )
-            StrictMode.setVmPolicy(
-                StrictMode.VmPolicy.Builder()
-                    .detectLeakedClosableObjects()
-                    .detectLeakedSqlLiteObjects()
-                    .penaltyLog()
-                    .build(),
-            )
-        }
+        // StrictMode removed: it logged every disk/network call on the main
+        // thread and added overhead that made the debug build feel laggy.
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = true
@@ -194,7 +178,15 @@ private fun MeloScreen() {
         onPlayYouTubeQueue = player::playYouTubeQueue,
         onPlayOnlineQueue = player::playOnlineQueue,
         onPlayTrack = {
-            player.play(it, RelatedQueue.related(it, tracks, engagement = player.engagementSnapshot()))
+            player.play(
+                it,
+                RelatedQueue.related(
+                    it,
+                    tracks,
+                    engagement = player.engagementSnapshot(),
+                    taste = MusicTaste.snapshot(context),
+                ),
+            )
         },
         onPlayQueueTrack = { track -> player.playFromQueue(track.localTrack) },
         onMoveQueueItem = player::moveQueueItem,

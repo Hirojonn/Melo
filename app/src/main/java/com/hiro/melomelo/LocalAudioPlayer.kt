@@ -73,10 +73,13 @@ class LocalAudioPlayer(context: Context) {
     private val sessionSeenKeys = linkedSetOf<String>()
     private var extendingQueue = false
     private var extendFailedForId: Long? = null
+    private var skipJob: kotlinx.coroutines.Job? = null
 
     var currentTrack by mutableStateOf<Track?>(null)
         private set
     var isPlaying by mutableStateOf(false)
+        private set
+    var volume by mutableStateOf(1f)
         private set
     private val positionStateInternal = mutableStateOf(0L)
     var positionMs: Long by positionStateInternal
@@ -131,6 +134,9 @@ class LocalAudioPlayer(context: Context) {
                 if (sessionSeenKeys.size > 500) {
                     sessionSeenKeys.remove(sessionSeenKeys.first())
                 }
+                // Taste profile: whatever the listener plays feeds the genre
+                // and artist signals that shape later queues and Autoplay.
+                MusicTaste.record(appContext, track.title, track.artist)
             }
             currentTrack = arriving
             positionMs = 0L
@@ -282,7 +288,7 @@ class LocalAudioPlayer(context: Context) {
                             recoveringTrackIds.remove(failedTrack.id)
                         }
                         if (failedTrack.uri.host?.contains("googlevideo.com") != true) {
-                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                         }
                     }
                 }
@@ -290,13 +296,15 @@ class LocalAudioPlayer(context: Context) {
                 synchronized(recoveringTrackIds) {
                     recoveringTrackIds.remove(failedTrack.id)
                 }
-                setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                 scope.launch { if (!released) skipAfterFailure(failedTrack) }
             }
         }
     }
 
     init {
+        volume = appContext.getSharedPreferences(AudioFidelity.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .getFloat(AudioFidelity.KEY_PLAYER_VOLUME, 1f).coerceIn(0f, 1f)
         scope.launch(Dispatchers.IO) {
             engagement = EngagementStore.load(appContext)
         }
@@ -310,6 +318,7 @@ class LocalAudioPlayer(context: Context) {
                     val connectedController = controllerFuture.get()
                     controller = connectedController
                     connectedController.addListener(listener)
+                    connectedController.volume = volume
                     repeatEnabled = connectedController.repeatMode != Player.REPEAT_MODE_OFF
                     syncQueue()
                     pendingPlay?.let { (track, tracks, startPositionMs) ->
@@ -341,14 +350,18 @@ class LocalAudioPlayer(context: Context) {
         // from the shuffle button for the new context.
         preSmartShuffleQueue = null
         shuffleEnabled = false
-        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
         // Queues never mix local (offline) and online tracks: keep only
         // entries of the same kind as the tapped track.
         val trackIsLocal = track.uri.scheme == "content" || track.uri.scheme == "file"
-        val sameKind = tracks.filter { item ->
-            val itemIsLocal = item.uri.scheme == "content" || item.uri.scheme == "file"
-            itemIsLocal == trackIsLocal
-        }
+        // Spotify-style queue: one entry per recording (no duplicate rows
+        // from mixed sources), same kind as the tapped track.
+        val sameKind = tracks
+            .filter { item ->
+                val itemIsLocal = item.uri.scheme == "content" || item.uri.scheme == "file"
+                itemIsLocal == trackIsLocal
+            }
+            .distinctBy { SmartQueue.keyFor(it) }
         val playQueue = if (sameKind.any { it.id == track.id }) sameKind else sameKind + track
         currentTrack = track
         queue = playQueue
@@ -388,19 +401,21 @@ class LocalAudioPlayer(context: Context) {
      */
     internal fun playYouTubeQueue(tracks: List<YtTrack>, startIndex: Int) {
         if (tracks.isEmpty() || startIndex !in tracks.indices) return
-        val placeholders = tracks.map(::ytPlaceholder)
+        val placeholders = tracks.map(::ytPlaceholder).distinctBy { SmartQueue.keyFor(it) }
+        val startPlaceholder = placeholders.firstOrNull { it.pendingVideoId == tracks[startIndex].videoId }
+            ?: placeholders.getOrNull(startIndex) ?: return
         queue = placeholders
-        currentTrack = placeholders[startIndex]
+        currentTrack = startPlaceholder
         positionMs = 0L
         errorMessage = null
         scope.launch {
             val ytTrack = tracks[startIndex]
-            val placeholder = placeholders[startIndex]
+            val placeholder = startPlaceholder
 
             // Matrix rule: YouTube is the startup source. Resolve and play it
             // before any addon/related work; no 1.8s tail wait or addon race
             // may sit on the first-audio path.
-            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
             val ytResolved = YouTubeMusic.resolveStream(ytTrack.videoId, appContext)
                 .getOrNull()?.let { stream ->
                     placeholder.copy(uri = Uri.parse(stream.url), pendingVideoId = null)
@@ -458,57 +473,76 @@ class LocalAudioPlayer(context: Context) {
                 sourceVideoId = null,
             )
         }
-        queue = placeholders
-        currentTrack = placeholders[startIndex]
+        val tapped = tracks[startIndex]
+        val placeholder = placeholders[startIndex]
+        val deduped = placeholders.distinctBy { SmartQueue.keyFor(it) }
+        val startPlaceholder = deduped.firstOrNull { it.id == placeholder.id } ?: placeholder
+        queue = deduped
+        currentTrack = startPlaceholder
         positionMs = 0L
         errorMessage = null
         scope.launch {
-            val tapped = tracks[startIndex]
-            val placeholder = placeholders[startIndex]
-
-            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-            val ytResolved = if (hintVideoId != null) {
-                YouTubeMusic.resolveStream(hintVideoId, appContext).getOrNull()?.let { resolved ->
-                    placeholder.copy(
-                        uri = Uri.parse(resolved.url),
-                        pendingAddonSourceId = null,
-                        pendingAddonTrackId = null,
-                        sourceVideoId = hintVideoId,
-                    )
-                }
-            } else {
-                resolveYouTubeByMetadata(tapped.title, tapped.artist)?.let { (url, videoId) ->
-                    placeholder.copy(
-                        uri = Uri.parse(url),
-                        pendingAddonSourceId = null,
-                        pendingAddonTrackId = null,
-                        sourceVideoId = videoId,
-                    )
-                }
-            }
-
-            // YouTube is the startup source. Only when YT is unavailable do
-            // we wait for the tapped addon source before starting any audio.
-            val resolved = ytResolved ?: run {
-                val config = AddonClient.loadConfigs(appContext)
-                    .firstOrNull { it.id == tapped.sourceId && it.enabled }
-                val stream = config?.let {
-                    withTimeoutOrNull(10_000) {
-                        AddonClient.resolveStream(it, tapped.id).getOrNull()
+            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
+            val config = AddonClient.loadConfigs(appContext)
+                .firstOrNull { it.id == tapped.sourceId && it.enabled }
+            // Race the YouTube stream against the addon stream and play
+            // whichever answers first. Waiting for YouTube first made
+            // recently-played taps slow or silent when YouTube stalled.
+            val resolved = coroutineScope {
+                val ytDeferred = async {
+                    withTimeoutOrNull(8_000) {
+                        if (hintVideoId != null) {
+                            YouTubeMusic.resolveStream(hintVideoId, appContext).getOrNull()?.let { resolved ->
+                                startPlaceholder.copy(
+                                    uri = Uri.parse(resolved.url),
+                                    pendingAddonSourceId = null,
+                                    pendingAddonTrackId = null,
+                                    sourceVideoId = hintVideoId,
+                                )
+                            }
+                        } else {
+                            resolveYouTubeByMetadata(tapped.title, tapped.artist)?.let { (url, videoId) ->
+                                startPlaceholder.copy(
+                                    uri = Uri.parse(url),
+                                    pendingAddonSourceId = null,
+                                    pendingAddonTrackId = null,
+                                    sourceVideoId = videoId,
+                                )
+                            }
+                        }
                     }
                 }
-                stream?.let { resolvedStream ->
-                    tapped.toTrack(resolvedStream.url).copy(
-                        id = placeholder.id,
+                val addonDeferred = async {
+                    if (config == null) return@async null
+                    val stream = withTimeoutOrNull(10_000) {
+                        AddonClient.resolveStream(config, tapped.id).getOrNull()
+                    } ?: return@async null
+                    // Only accept an addon URL that actually serves audio;
+                    // an expired source must fall through to YouTube instead
+                    // of failing after the tap and skipping songs.
+                    if (!YouTubeMusic.probeUrlLoose(stream.url)) return@async null
+                    tapped.toTrack(stream.url).copy(
+                        id = startPlaceholder.id,
                         addonSourceId = tapped.sourceId,
                         addonTrackId = tapped.id,
                     )
                 }
+                var first: Track? = null
+                val remaining = mutableListOf<Deferred<Track?>>(ytDeferred, addonDeferred)
+                while (first == null && remaining.isNotEmpty()) {
+                    val done = select<Deferred<Track?>> {
+                        remaining.forEach { deferred -> deferred.onAwait { deferred } }
+                    }
+                    remaining.remove(done)
+                    first = done.await()
+                }
+                remaining.forEach { it.cancel() }
+                first
             }
 
             if (released) return@launch
             if (resolved != null) {
-                val startQueue = replaceInQueue(placeholders, placeholder.id, resolved)
+                val startQueue = replaceInQueue(deduped, startPlaceholder.id, resolved)
                 play(resolved, startQueue)
 
                 scope.launch {
@@ -553,26 +587,19 @@ class LocalAudioPlayer(context: Context) {
 
     /** Lossless-addon-only resolution for a YouTube track (raced against the direct stream). */
     private suspend fun resolveYouTubeViaAddons(yt: YtTrack, placeholder: Track): Track? {
-        val configs = AddonClient.loadConfigs(appContext).filter { it.enabled }
-        if (configs.isEmpty()) return null
         val queryText = "${yt.title} ${yt.artist}".trim()
-        val candidates = coroutineScope {
-            configs.map { config ->
-                async {
-                    withTimeoutOrNull(3_000) {
-                        AddonClient.search(config, queryText).getOrDefault(emptyList())
-                    } ?: emptyList()
-                }
-            }.awaitAll().flatten()
-        }
-        val match = YouTubeMusic.bestMatch(yt, candidates) ?: return null
-        val config = configs.firstOrNull { it.id == match.sourceId } ?: return null
-        val stream = AddonClient.resolveStream(config, match.id).getOrNull() ?: return null
-        return match.toTrack(stream.url).copy(
+        val found = findLosslessCopy(
+            yt = yt,
+            queryText = queryText,
+            requireLossless = false,
+            searchTimeoutMs = 2_000L,
+            resolveTimeoutMs = 5_500L,
+        ) ?: return null
+        return found.match.toTrack(found.stream.url).copy(
             id = placeholder.id,
             sourceVideoId = yt.videoId,
-            addonSourceId = match.sourceId,
-            addonTrackId = match.id,
+            addonSourceId = found.match.sourceId,
+            addonTrackId = found.match.id,
         )
     }
 
@@ -606,11 +633,22 @@ class LocalAudioPlayer(context: Context) {
             if (yt.videoId == seedVideoId || yt.videoId.isBlank()) return
             pool += RelatedCandidate(ytPlaceholder(yt), yt.title, yt.artist, yt.durationMs, poolIndex++)
         }
+        // Learned genre taste: a Pop-heavy listening history seeds Pop even
+        // when the seed song itself belongs to another style.
+        val taste = MusicTaste.snapshot(appContext)
+        val preferredGenre = taste.dominantGenre
         if (seedVideoId != null) {
             YouTubeMusic.radio(seedVideoId, appContext).forEach(::addYt)
         }
         if (pool.size < 12 && seedArtist.isNotBlank()) {
             YouTubeMusic.search("$seedArtist greatest hits", appContext)
+                .getOrDefault(emptyList())
+                .filter { it.isSong }
+                .forEach(::addYt)
+        }
+        if (pool.size < 12 && preferredGenre != null) {
+            val genreQuery = if (preferredGenre == "OPM") "OPM greatest hits" else "$preferredGenre songs"
+            YouTubeMusic.search(genreQuery, appContext)
                 .getOrDefault(emptyList())
                 .filter { it.isSong }
                 .forEach(::addYt)
@@ -671,6 +709,8 @@ class LocalAudioPlayer(context: Context) {
                     SmartQueue.engagementFor(candidate.placeholder, engagement),
                     System.currentTimeMillis(),
                 )
+                // Genre taste: Pop-heavy plays keep the queue Pop.
+                score += taste.candidateBoost(candidate.title, candidate.artist)
                 score += maxOf(0, 30 - candidate.poolIndex)
                 candidate to score
             }
@@ -765,14 +805,14 @@ class LocalAudioPlayer(context: Context) {
             val stream = config?.let {
                 AddonClient.resolveStream(it, addonTrackId).getOrNull()
             }
-            if (stream != null) {
+            if (stream != null && YouTubeMusic.probeUrlLoose(stream.url)) {
                 return track.copy(
                     uri = Uri.parse(stream.url),
                     pendingAddonSourceId = null,
                     pendingAddonTrackId = null,
                 )
             }
-            // Addon refused: same recording via YouTube Music.
+            // Addon refused or dead: same recording via YouTube Music.
             return resolveYouTubeByMetadata(track.title, track.artist)?.let { (url, videoId) ->
                 track.copy(
                     uri = Uri.parse(url),
@@ -803,6 +843,8 @@ class LocalAudioPlayer(context: Context) {
         if (clearFormat) editor.remove(AudioFidelity.KEY_CURRENT_FORMAT)
         editor.apply()
     }
+
+
 
     /**
      * Layered recovery for a refused stream (googlevideo 403 etc.): fresh
@@ -854,7 +896,7 @@ class LocalAudioPlayer(context: Context) {
             val stream = config?.let {
                 AddonClient.resolveStream(it, addonTrackId).getOrNull()
             }
-            if (stream != null) {
+            if (stream != null && YouTubeMusic.probeUrlLoose(stream.url)) {
                 return failedTrack.copy(
                     uri = Uri.parse(stream.url),
                     pendingAddonSourceId = null,
@@ -895,12 +937,11 @@ class LocalAudioPlayer(context: Context) {
 
     /** Last resort after a source failure: skip on instead of halting. */
     private suspend fun skipAfterFailure(failedTrack: Track) {
-        delay(250)
+        delay(200)
         if (released || currentTrack?.id != failedTrack.id) return
         val connectedController = controller ?: return
-        var skipped = false
-        repeat(5) {
-            if (!connectedController.hasNextMediaItem()) return@repeat
+        for (attempt in 0 until 3) {
+            if (!connectedController.hasNextMediaItem()) break
             val nextIndex = connectedController.currentMediaItemIndex + 1
             val nextTrack = queue.getOrNull(nextIndex)
                 ?: findTrack(connectedController.getMediaItemAt(nextIndex))
@@ -912,23 +953,27 @@ class LocalAudioPlayer(context: Context) {
                     catalogById = catalogById + (resolved.id to resolved)
                     catalog = catalogById.values.toList()
                     connectedController.replaceMediaItem(nextIndex, mediaItemFor(resolved))
-                } else {
-                    // Can't serve this next item either — skip past it.
                 }
             }
             connectedController.seekToNextMediaItem()
             connectedController.play()
-            delay(350)
-            if (connectedController.isPlaying && !connectedController.isPlayingAd()) {
-                skipped = true
-                return@repeat
+            // Wait for the new track to actually start (or reach READY).
+            // The old fixed 350ms check skipped healthy tracks that were
+            // still buffering — the "Next jumps 3 songs" bug.
+            var waited = 0
+            while (waited < 4_000 && !connectedController.isPlaying) {
+                if (released) return
+                val state = connectedController.playbackState
+                if (state == Player.STATE_READY || state == Player.STATE_ENDED) break
+                delay(150)
+                waited += 150
+            }
+            if (connectedController.isPlaying || connectedController.playbackState == Player.STATE_READY) {
+                errorMessage = null
+                return
             }
         }
-        if (skipped) {
-            errorMessage = null
-        } else {
-            errorMessage = "Couldn't load the next track."
-        }
+        errorMessage = "Couldn't load the next track."
     }
 
     private fun replaceInQueue(list: List<Track>, trackId: Long, resolved: Track): List<Track> =
@@ -975,13 +1020,15 @@ class LocalAudioPlayer(context: Context) {
     private fun prefetchNextPlayable() {
         val connectedController = controller ?: return
         val currentIndex = connectedController.currentMediaItemIndex
-        for (offset in 1..3) {
+        for (offset in 1..2) {
             val nextIndex = currentIndex + offset
             if (nextIndex !in 0 until connectedController.mediaItemCount) continue
             val track = queue.getOrNull(nextIndex)
                 ?: findTrack(connectedController.getMediaItemAt(nextIndex)) ?: continue
-            val shouldRefresh = track.sourceVideoId != null ||
-                track.uri.host?.contains("googlevideo.com") == true
+            // Only refresh pending entries and expiring googlevideo URLs.
+            // Addon FLAC entries must never be replaced by a YouTube URL.
+            val isGooglevideo = track.uri.host?.contains("googlevideo.com") == true
+            val shouldRefresh = track.isPending || isGooglevideo
             if (!shouldRefresh || !playablePrefetchAttempts.add(track.id)) continue
             scope.launch {
                 val refreshed = withTimeoutOrNull(8_000) { resolveFreshPlayableTrack(track) }
@@ -1042,9 +1089,15 @@ class LocalAudioPlayer(context: Context) {
         ) {
             return
         }
+        // Wait until the timeline holds the whole queue (background
+        // expansion / related tail still adding) so the "near the end"
+        // check uses the real queue length, not a partial timeline.
+        if (connectedController.mediaItemCount < queue.size) return
         val count = connectedController.mediaItemCount
         if (count == 0) return
-        if (count - 1 - connectedController.currentMediaItemIndex > 4) return
+        val currentQueueIndex = queue.indexOfFirst { it.id == currentTrack?.id }
+            .takeIf { it >= 0 } ?: connectedController.currentMediaItemIndex
+        if (queue.size - 1 - currentQueueIndex > 4) return
         val seed = queue.lastOrNull()
             ?: findTrack(connectedController.getMediaItemAt(count - 1)) ?: return
         if (extendFailedForId == seed.id) return
@@ -1098,6 +1151,7 @@ class LocalAudioPlayer(context: Context) {
                 pool = localPool,
                 limit = 21,
                 engagement = engagement,
+                taste = MusicTaste.snapshot(appContext),
             ).drop(1).take(20)
         } else {
             buildRelatedQueue(
@@ -1166,7 +1220,7 @@ class LocalAudioPlayer(context: Context) {
                     val shelvedIndex = queue.indexOfFirst { it.sourceVideoId == videoId }
                     if (released || shelvedIndex < 0) {
                         if (!released && currentTrack?.sourceVideoId == videoId) {
-                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                         }
                         return@launch
                     }
@@ -1174,7 +1228,7 @@ class LocalAudioPlayer(context: Context) {
                     if (swapped) {
                         synchronized(shelvedUpgrades) { shelvedUpgrades.remove(videoId) }
                     } else if (!released && currentTrack?.sourceVideoId == videoId) {
-                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                     }
                     return@launch
                 }
@@ -1228,14 +1282,14 @@ class LocalAudioPlayer(context: Context) {
                         ) {
                             // Swap aborted before the handoff: still YouTube,
                             // retain the proven copy on the shelf for a re-offer.
-                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                            setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                         }
                     } else if (!released && currentTrack?.sourceVideoId == videoId) {
-                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                     }
                 }
                 if (!settled && !released && currentTrack?.sourceVideoId == videoId) {
-                    setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                    setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                 }
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
@@ -1252,41 +1306,103 @@ class LocalAudioPlayer(context: Context) {
         synchronized(upgradeJobs) { upgradeJobs[videoId] = job }
     }
 
-    /** Parallel FLAC scan: sources searched concurrently, each capped at 600ms. */
-    private suspend fun scanForFlac(track: Track, videoId: String): Pair<AddonTrack, AddonStream>? {
-        val configs = AddonClient.loadConfigs(appContext).filter { it.enabled }
+    private data class LosslessMatch(
+        val match: AddonTrack,
+        val stream: AddonStream,
+        val sourceName: String,
+    )
+
+    /**
+     * Matrix search across online sources: every enabled source is searched
+     * in parallel for the same recording, then each source's best match is
+     * resolved + probed. The first playable lossless copy wins, so when a
+     * song is not on Qobuz it falls through to Monochrome FLAC (and any
+     * other enabled online source), and only then stays on YouTube Music.
+     *
+     * [preferredSourceId] (a manual source choice) searches and resolves only
+     * that source.
+     */
+    private suspend fun findLosslessCopy(
+        yt: YtTrack,
+        queryText: String,
+        preferredSourceId: String? = null,
+        requireLossless: Boolean = true,
+        searchTimeoutMs: Long = 2_000L,
+        resolveTimeoutMs: Long = 7_500L,
+    ): LosslessMatch? {
+        val allConfigs = AddonClient.loadConfigs(appContext).filter { it.enabled }
+        if (allConfigs.isEmpty()) return null
+        val configs = if (preferredSourceId != null) {
+            allConfigs.filter { it.id == preferredSourceId }
+        } else {
+            allConfigs
+        }
         if (configs.isEmpty()) return null
-        val ytTrack = YtTrack(
-            videoId = videoId,
-            title = track.title,
-            artist = track.artist,
-            durationMs = track.durationMs,
-            artworkUrl = "",
-            isSong = true,
-        )
-        val query = "${track.title} ${track.artist}".trim()
-        val candidates = coroutineScope {
+        val matched = coroutineScope {
             configs.map { config ->
                 async {
-                    withTimeoutOrNull(4_000) {
-                        AddonClient.search(config, query).getOrDefault(emptyList())
+                    val candidates = withTimeoutOrNull(searchTimeoutMs) {
+                        AddonClient.search(config, queryText).getOrDefault(emptyList())
                     } ?: emptyList()
+                    YouTubeMusic.bestMatch(yt, candidates)?.let { match -> config to match }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll().filterNotNull()
         }
-        val match = YouTubeMusic.bestMatch(ytTrack, candidates) ?: run {
-            android.util.Log.d(
-                "Upgrade",
-                "scan reject no-match videoId=$videoId candidates=${candidates.size} " +
-                    "first=${candidates.firstOrNull()?.let { "${it.title}|${it.artist}|${it.durationMs}ms" }}",
-            )
+        if (matched.isEmpty()) {
+            android.util.Log.d("Upgrade", "scan reject no-match query='$queryText' sources=${configs.size}")
             return null
         }
-        val config = configs.firstOrNull { it.id == match.sourceId } ?: return null
-        val stream = AddonClient.resolveStream(config, match.id).getOrNull() ?: run {
-            android.util.Log.d("Upgrade", "scan reject resolve-failed ${match.title}")
-            return null
+
+        suspend fun resolveOne(pair: Pair<AddonConfig, AddonTrack>): LosslessMatch? {
+            val (config, match) = pair
+            val stream = withTimeoutOrNull(resolveTimeoutMs) {
+                AddonClient.resolveStream(config, match.id).getOrNull()
+            } ?: run {
+                android.util.Log.d("Upgrade", "scan reject resolve-failed ${config.name} ${match.title}")
+                return null
+            }
+            // BitChord/ReChord verify against the actual decoder in the silent
+            // audition player, not a range-read MIME label. Monochrome commonly
+            // serves FLAC as application/octet-stream; rejecting that Content-Type
+            // here was the blocker even though MonoResolve returned quality=lossless.
+            if (!YouTubeMusic.probeUrlLoose(stream.url)) {
+                android.util.Log.d("Upgrade", "scan reject probe-failed ${config.name} ${match.title}")
+                return null
+            }
+            if (requireLossless && !isLosslessStream(stream)) {
+                android.util.Log.d(
+                    "Upgrade",
+                    "scan reject not-lossless source=${config.name} format='${stream.format}' quality='${stream.quality}'",
+                )
+                return null
+            }
+            android.util.Log.d("Upgrade", "lossless candidate ${config.name} ${match.title}")
+            return LosslessMatch(match, stream, config.name)
         }
+
+        // Manual choice: only that source, in source order.
+        if (preferredSourceId != null) {
+            return resolveOne(matched.first())
+        }
+        // Automatic enhancing: race each source's best match; whichever
+        // source actually serves audio first wins (Qobuz or Monochrome).
+        return coroutineScope {
+            val deferred = matched.map { pair -> async { resolveOne(pair) } }
+            var winner: LosslessMatch? = null
+            val remaining = deferred.toMutableList()
+            while (winner == null && remaining.isNotEmpty()) {
+                val done = select<Deferred<LosslessMatch?>> {
+                    remaining.forEach { pending -> pending.onAwait { pending } }
+                }
+                remaining.remove(done)
+                winner = done.await()
+            }
+            remaining.forEach { it.cancel() }
+            winner
+        }
+    }
+
+    private fun isLosslessStream(stream: AddonStream): Boolean {
         val declaredLossless = stream.format.contains("flac", ignoreCase = true) ||
             stream.format.contains("alac", ignoreCase = true) ||
             stream.format.contains("lossless", ignoreCase = true) ||
@@ -1305,128 +1421,83 @@ class LocalAudioPlayer(context: Context) {
             stream.format.isBlank() ||
                 stream.format.equals("unknown", ignoreCase = true) ||
                 stream.format.equals("lossless", ignoreCase = true)
-        if (!declaredLossless && !addonFormatBlankOrUnknown) {
-            android.util.Log.d(
-                "Upgrade",
-                "scan reject not-lossless format='${stream.format}' quality='${stream.quality}' url=${stream.url.take(60)}",
-            )
-            return null
-        }
-        // BitChord/ReChord verify against the actual decoder in the silent
-        // audition player, not a range-read MIME label. Monochrome commonly
-        // serves FLAC as application/octet-stream; rejecting that Content-Type
-        // here was the blocker even though MonoResolve returned quality=lossless.
-        if (!YouTubeMusic.probeUrlLoose(stream.url)) {
-            android.util.Log.d("Upgrade", "scan reject probe-failed ${match.title}")
-            return null
-        }
-        android.util.Log.d("Upgrade", "FLAC candidate reachable for $videoId")
-        return match to stream
+        return declaredLossless || addonFormatBlankOrUnknown
+    }
+
+    /** Automatic-enhancing scan: Qobuz / Monochrome FLAC with YouTube fallback. */
+    private suspend fun scanForFlac(track: Track, videoId: String): Pair<AddonTrack, AddonStream>? {
+        val ytTrack = YtTrack(
+            videoId = videoId,
+            title = track.title,
+            artist = track.artist,
+            durationMs = track.durationMs,
+            artworkUrl = "",
+            isSong = true,
+        )
+        val query = "${track.title} ${track.artist}".trim()
+        val found = findLosslessCopy(
+            yt = ytTrack,
+            queryText = query,
+            requireLossless = true,
+        ) ?: return null
+        android.util.Log.d("Upgrade", "FLAC candidate reachable for $videoId via ${found.sourceName}")
+        return found.match to found.stream
     }
 
     /**
-     * User-chosen source switch for the current song: lossless addon
-     * (Monochrome/Qobuz FLAC) vs the direct YouTube Music stream.
-     * Resolves first and only swaps once the new stream is ready, so the
-     * current playback never stops for a dead source.
+     * User-chosen source switch for the current song. [targetSourceId] is
+     * [SOURCE_YOUTUBE] for the direct YouTube Music stream, or the id of an
+     * enabled online source (builtin:qobuz, builtin:monochrome, or a custom
+     * addon). Resolves first and only swaps once the new stream is ready, so
+     * the current playback never stops for a dead source. The automatic
+     * enhancing scan stays untouched for normal YouTube playback.
      */
-    fun switchPlaybackSource(lossless: Boolean) {
+    fun switchPlaybackSource(targetSourceId: String) {
         val track = currentTrack ?: return
         val isHttp = track.uri.scheme == "http" || track.uri.scheme == "https"
         if (!isHttp && track.sourceVideoId == null) return
         val isYouTubeSource = track.uri.host?.contains("googlevideo.com") == true
-        val isLosslessSource = isHttp && !isYouTubeSource
-        if (lossless == isLosslessSource && (!lossless || isLosslessSource)) return
-        if (lossless && isLosslessSource) return
-        if (!lossless && isYouTubeSource) return
+        val currentAddonId = track.addonSourceId ?: track.pendingAddonSourceId
+        if (targetSourceId == SOURCE_YOUTUBE) {
+            if (isYouTubeSource) return
+        } else if (!isYouTubeSource && currentAddonId == targetSourceId) {
+            return
+        }
         val startPosition = controller?.currentPosition?.coerceAtLeast(0L) ?: positionMs
+        // A manual source choice takes over from the background scan for
+        // this song; the scan resumes if the manual switch fails.
+        track.sourceVideoId?.let { videoId ->
+            synchronized(upgradeJobs) { upgradeJobs.remove(videoId)?.cancel() }
+        }
         scope.launch {
-            setEnhanceState(
-                if (lossless) AudioFidelity.ENHANCE_ENHANCING else AudioFidelity.ENHANCE_ORIGINAL,
-            )
-            if (lossless) {
-                errorMessage = null
-                val yt = track.sourceVideoId?.let { videoId ->
-                    YtTrack(videoId, track.title, track.artist, track.durationMs, "", true)
-                } ?: YouTubeMusic.search("${track.title} ${track.artist}".trim(), appContext)
-                    .getOrDefault(emptyList())
-                    .firstOrNull { it.isSong }
-                if (yt == null) {
-                    if (currentTrack?.id == track.id) {
-                        errorMessage = "Couldn't find this song on YouTube Music."
-                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-                    }
-                    return@launch
-                }
-                val configs = AddonClient.loadConfigs(appContext).filter { it.enabled }
-                val queryText = "${track.title} ${track.artist}".trim()
-                val candidates = coroutineScope {
-                    configs.map { config ->
-                        async {
-                            withTimeoutOrNull(3_000) {
-                                AddonClient.search(config, queryText).getOrDefault(emptyList())
-                            } ?: emptyList()
-                        }
-                    }.awaitAll().flatten()
-                }
-                val match = YouTubeMusic.bestMatch(yt, candidates)
-                val config = match?.let { candidate ->
-                    configs.firstOrNull { it.id == candidate.sourceId }
-                }
-                val stream = if (match != null && config != null) {
-                    AddonClient.resolveStream(config, match.id).getOrNull()
-                } else {
-                    null
-                }
-                // Current playback keeps going untouched; tell the user
-                // when no Hi-Fi copy exists instead of failing silently.
-                if (stream == null || match == null) {
-                    if (currentTrack?.id == track.id) {
-                        errorMessage = "No Hi-Fi copy found for this song. It will keep playing from YouTube."
-                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-                    }
-                    return@launch
-                }
-                if (!YouTubeMusic.probeUrlLoose(stream.url)) {
-                    if (currentTrack?.id == track.id) {
-                        errorMessage = "The Hi-Fi copy did not load. Try again."
-                        setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-                    }
-                    return@launch
-                }
-                if (released || currentTrack?.id != track.id) return@launch
-                val switched = match.toTrack(stream.url).copy(
-                    id = track.id,
-                    sourceVideoId = yt.videoId,
-                    addonSourceId = match.sourceId,
-                    addonTrackId = match.id,
-                )
-                val switchIndex = queue.indexOfFirst { it.id == track.id }
-                if (switchIndex >= 0) {
-                    smoothSwapTo(switched, switchIndex)
-                } else {
-                    play(switched, replaceInQueue(queue, track.id, switched), startPosition)
-                }
-                if (switched.uri.host?.contains("googlevideo.com") == true) {
-                    setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-                }
-            } else {
+            errorMessage = null
+            if (targetSourceId == SOURCE_YOUTUBE) {
+                setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
                 val videoId = track.sourceVideoId
                     ?: YouTubeMusic.search("${track.title} ${track.artist}".trim(), appContext)
                         .getOrDefault(emptyList())
                         .firstOrNull { it.isSong }
                         ?.videoId
                 if (videoId == null) {
-                    if (!released) errorMessage = "Couldn't find this song on YouTube Music."
+                    if (currentTrack?.id == track.id) {
+                        errorMessage = "Couldn't find this song on YouTube Music."
+                        restoreEnhanceStateAfterManualSwitch(isYouTubeSource)
+                        if (isYouTubeSource) maybeUpgradeInBackground(track)
+                    }
                     return@launch
                 }
                 val resolved = YouTubeMusic.resolveStream(videoId, appContext).getOrNull()
                 if (resolved == null) {
+                    if (currentTrack?.id == track.id) {
+                        errorMessage = "YouTube Music playback is unavailable for this song."
+                        restoreEnhanceStateAfterManualSwitch(isYouTubeSource)
+                        if (isYouTubeSource) maybeUpgradeInBackground(track)
+                    }
                     return@launch
                 }
                 if (released || currentTrack?.id != track.id) return@launch
-                // User explicitly chose YouTube: don't let the background
-                // upgrade scan swap this song back to FLAC.
+                // User explicitly chose YouTube: keep the automatic enhancing
+                // scan from swapping this song back to a lossless source.
                 upgradeSuppressed.add(videoId)
                 val switched = track.copy(
                     uri = Uri.parse(resolved.url),
@@ -1434,17 +1505,104 @@ class LocalAudioPlayer(context: Context) {
                     pendingVideoId = null,
                     pendingAddonSourceId = null,
                     pendingAddonTrackId = null,
+                    addonSourceId = null,
+                    addonTrackId = null,
                 )
-                val switchIndex = queue.indexOfFirst { it.id == track.id }
-                if (switchIndex >= 0) {
-                    smoothSwapTo(switched, switchIndex)
-                } else {
-                    play(switched, replaceInQueue(queue, track.id, switched), startPosition)
-                }
-                if (switched.uri.host?.contains("googlevideo.com") == true) {
-                    setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-                }
+                swapCurrentSourceNow(track, switched, startPosition)
+                setEnhanceState(AudioFidelity.ENHANCE_ORIGINAL, clearFormat = true)
+                return@launch
             }
+
+            setEnhanceState(AudioFidelity.ENHANCE_ENHANCING)
+            val config = AddonClient.loadConfigs(appContext)
+                .firstOrNull { it.id == targetSourceId && it.enabled }
+            if (config == null) {
+                if (currentTrack?.id == track.id) {
+                    errorMessage = "That online source is turned off."
+                    restoreEnhanceStateAfterManualSwitch(isYouTubeSource)
+                    if (isYouTubeSource) maybeUpgradeInBackground(track)
+                }
+                return@launch
+            }
+            val yt = track.sourceVideoId?.let { videoId ->
+                YtTrack(videoId, track.title, track.artist, track.durationMs, "", true)
+            } ?: YouTubeMusic.search("${track.title} ${track.artist}".trim(), appContext)
+                .getOrDefault(emptyList())
+                .firstOrNull { it.isSong }
+            if (yt == null) {
+                if (currentTrack?.id == track.id) {
+                    errorMessage = "Couldn't find this song on YouTube Music."
+                    restoreEnhanceStateAfterManualSwitch(isYouTubeSource)
+                    if (isYouTubeSource) maybeUpgradeInBackground(track)
+                }
+                return@launch
+            }
+            val found = findLosslessCopy(
+                yt = yt,
+                queryText = "${track.title} ${track.artist}".trim(),
+                preferredSourceId = config.id,
+                requireLossless = false,
+            )
+            if (found == null) {
+                if (currentTrack?.id == track.id) {
+                    errorMessage = "No ${config.name} copy found for this song. Keeping the current source."
+                    restoreEnhanceStateAfterManualSwitch(isYouTubeSource)
+                    if (isYouTubeSource) maybeUpgradeInBackground(track)
+                }
+                return@launch
+            }
+            if (released || currentTrack?.id != track.id) return@launch
+            val switched = found.match.toTrack(found.stream.url).copy(
+                id = track.id,
+                sourceVideoId = yt.videoId,
+                pendingVideoId = null,
+                pendingAddonSourceId = null,
+                pendingAddonTrackId = null,
+                addonSourceId = found.match.sourceId,
+                addonTrackId = found.match.id,
+            )
+            val switchIndex = queue.indexOfFirst { it.id == track.id }
+            val swapped = if (switchIndex >= 0) {
+                smoothSwapTo(switched, switchIndex)
+            } else {
+                false
+            }
+            if (!swapped && currentTrack?.id == track.id && !released) {
+                // Paused/skip-race fallback: swap the current item in place.
+                swapCurrentSourceNow(track, switched, startPosition)
+                setEnhanceState(AudioFidelity.ENHANCE_ENHANCED)
+            }
+        }
+    }
+
+    private fun restoreEnhanceStateAfterManualSwitch(wasYouTube: Boolean) {
+        setEnhanceState(
+            if (wasYouTube) AudioFidelity.ENHANCE_ORIGINAL else AudioFidelity.ENHANCE_ENHANCED,
+        )
+    }
+
+    /** Immediate in-place source replacement (manual switches, paused state). */
+    private fun swapCurrentSourceNow(track: Track, switched: Track, startPosition: Long) {
+        val active = controller
+        val index = queue.indexOfFirst { it.id == track.id }
+        val replacedQueue = replaceInQueue(queue, track.id, switched)
+        catalogById = catalogById + (switched.id to switched)
+        catalog = catalogById.values.toList()
+        if (active == null || index < 0 || active.currentMediaItem?.mediaId != track.id.toString()) {
+            play(switched, replacedQueue, startPosition)
+            return
+        }
+        val wasPlaying = active.isPlaying || active.playWhenReady
+        queue = replacedQueue
+        localTrackCache.clear()
+        try {
+            active.replaceMediaItem(index, mediaItemFor(switched))
+            active.seekTo(index, startPosition)
+            active.prepare()
+            if (wasPlaying) active.play()
+            currentTrack = switched
+        } catch (_: Exception) {
+            play(switched, replacedQueue, startPosition)
         }
     }
 
@@ -1595,6 +1753,43 @@ class LocalAudioPlayer(context: Context) {
             errorMessage = "There is no next track in the queue."
             return
         }
+        val nextIndex = connectedController.currentMediaItemIndex + 1
+        val nextTrack = queue.getOrNull(nextIndex)
+            ?: findTrack(connectedController.getMediaItemAt(nextIndex))
+        val needsResolve = nextTrack != null && (
+            nextTrack.isPending ||
+                nextTrack.uri.host?.contains("googlevideo.com") == true
+            )
+        if (nextTrack != null && needsResolve) {
+            // Resolve the next stream BEFORE advancing so Next never lands
+            // on an unresolved placeholder (which errored and skipped songs).
+            val fromId = connectedController.currentMediaItem?.mediaId
+            errorMessage = null
+            skipJob?.cancel()
+            skipJob = scope.launch {
+                val resolved = withTimeoutOrNull(6_000) { resolveFreshPlayableTrack(nextTrack) }
+                if (released) return@launch
+                val active = controller ?: return@launch
+                if (active.currentMediaItem?.mediaId != fromId) return@launch
+                if (resolved != null) {
+                    queue = replaceInQueue(queue, nextTrack.id, resolved)
+                    catalogById = catalogById + (resolved.id to resolved)
+                    catalog = catalogById.values.toList()
+                    if (
+                        nextIndex in 0 until active.mediaItemCount &&
+                        active.getMediaItemAt(nextIndex).mediaId == nextTrack.id.toString()
+                    ) {
+                        active.replaceMediaItem(nextIndex, mediaItemFor(resolved))
+                    }
+                }
+                if (active.currentMediaItem?.mediaId != fromId) return@launch
+                if (active.hasNextMediaItem()) {
+                    active.seekToNextMediaItem()
+                    active.play()
+                }
+            }
+            return
+        }
         // Matrix: YouTube plays FIRST. Just advance; background upgrade
         // will scan for FLAC/DAC and smooth-swap if found within 10s.
         connectedController.seekToNextMediaItem()
@@ -1624,7 +1819,15 @@ class LocalAudioPlayer(context: Context) {
         val connectedController = controller ?: return
         if (from == to || from !in queue.indices || to !in queue.indices) return
         val newQueue = queue.toMutableList().apply { add(to, removeAt(from)) }
-        applyQueueChange(connectedController, newQueue)
+        queue = newQueue
+        catalogById = (catalog + newQueue).associateBy { it.id }
+        catalog = catalogById.values.toList()
+        try {
+            // Move in the live timeline: playback keeps going (no reload).
+            connectedController.moveMediaItem(from, to)
+        } catch (_: Exception) {
+            applyQueueChange(connectedController, newQueue)
+        }
     }
 
     /** Removes a queue entry (swipe in the Queue dialog). */
@@ -1636,7 +1839,16 @@ class LocalAudioPlayer(context: Context) {
             return
         }
         val newQueue = queue.toMutableList().apply { removeAt(index) }
-        applyQueueChange(connectedController, newQueue)
+        val wasCurrent = connectedController.currentMediaItemIndex == index
+        queue = newQueue
+        catalogById = (catalog + newQueue).associateBy { it.id }
+        catalog = catalogById.values.toList()
+        try {
+            connectedController.removeMediaItem(index)
+            if (wasCurrent) connectedController.play()
+        } catch (_: Exception) {
+            applyQueueChange(connectedController, newQueue)
+        }
     }
 
     private fun applyQueueChange(player: MediaController, newQueue: List<Track>) {
@@ -1675,8 +1887,27 @@ class LocalAudioPlayer(context: Context) {
     }
 
     fun playFromQueue(track: Track) {
+        val connectedController = controller
+        val index = queue.indexOfFirst { it.id == track.id }
+        if (connectedController != null && index >= 0 && index < connectedController.mediaItemCount) {
+            // Jump inside the existing queue: keep the order and shuffle state.
+            errorMessage = null
+            connectedController.seekTo(index, 0L)
+            connectedController.play()
+            currentTrack = track
+            return
+        }
         val activeQueue = queue
         play(track, activeQueue.ifEmpty { catalog })
+    }
+
+    /** Player volume (0..1), shared with the playback service. */
+    fun updateVolume(value: Float) {
+        val clamped = value.coerceIn(0f, 1f)
+        volume = clamped
+        controller?.volume = clamped
+        appContext.getSharedPreferences(AudioFidelity.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putFloat(AudioFidelity.KEY_PLAYER_VOLUME, clamped).apply()
     }
 
     fun seekTo(position: Long) {
@@ -1819,19 +2050,24 @@ class LocalAudioPlayer(context: Context) {
 
         if (tracks.size > 1) {
             scope.launch(Dispatchers.Default) {
+                // Let the tapped track start first. Expanding the full queue
+                // in the same frame competed with ExoPlayer start-up.
+                delay(250)
                 val before = tracks.take(startIndex).map(::mediaItemFor)
                 val after = tracks.drop(startIndex + 1).map(::mediaItemFor)
                 if (released) return@launch
                 withContext(Dispatchers.Main) {
                     if (released) return@withContext
                     try {
-                        // Keep exact order: active item stays at index 0 while
-                        // before-items are prepended, then after-items append.
-                        // Prepend in reverse to preserve the original order.
-                        before.asReversed().forEachIndexed { offset, item ->
-                            player.addMediaItem(offset, item)
+                        // Bulk IPC: one call per side instead of one binder call
+                        // per song. A large library otherwise blocked the main
+                        // thread for seconds on first play.
+                        if (before.isNotEmpty()) {
+                            player.addMediaItems(0, before)
                         }
-                        after.forEach { item -> player.addMediaItem(item) }
+                        if (after.isNotEmpty()) {
+                            player.addMediaItems(player.mediaItemCount, after)
+                        }
                         preloadNextArtwork()
                         prefetchNextPending()
                         prefetchNextPlayable()
@@ -1870,9 +2106,16 @@ class LocalAudioPlayer(context: Context) {
             val mediaItems = snapshotItems.mapNotNull(::findTrackFromSnapshot)
             val snapshotCurrent = snapshotItems.getOrNull(snapshotIndex)
                 ?.let(::findTrackFromSnapshot)
+            // The timeline can be a PARTIAL view of the queue while the
+            // background expansion or the related tail is still adding
+            // items. Never replace the real queue with that partial list
+            // (that wiped the queue to 1 item and broke Next/Queue).
+            val timelineIds = snapshotItems.mapNotNull { it.mediaId.toLongOrNull() }
+            val queueIds = queue.mapTo(mutableSetOf()) { it.id }
+            val timelineIsSubset = timelineIds.isNotEmpty() && timelineIds.all { it in queueIds }
             withContext(Dispatchers.Main) {
                 if (released) return@withContext
-                queue = mediaItems
+                if (!timelineIsSubset) queue = mediaItems
                 snapshotCurrent?.let { currentTrack = it }
                 isPlaying = snapshotPlaying
                 positionMs = snapshotPosition
@@ -1956,5 +2199,6 @@ class LocalAudioPlayer(context: Context) {
     private companion object {
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
         const val ADDON_PLACEHOLDER_URI = "melo-addon://pending"
+        const val SOURCE_YOUTUBE = "yt"
     }
 }

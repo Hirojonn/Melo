@@ -83,7 +83,7 @@ internal object OnlineHistory {
             sourceName = when {
                 isYouTubeStream -> "YouTube Music"
                 track.addonSourceId == "builtin:monochrome" ||
-                    track.pendingAddonSourceId == "builtin:monochrome" -> "Monochrome FLAC"
+                    track.pendingAddonSourceId == "builtin:monochrome" -> "Monochrome"
                 track.addonSourceId == "builtin:qobuz" ||
                     track.pendingAddonSourceId == "builtin:qobuz" ||
                     track.addonSourceId == "builtin:qobuzdl" ||

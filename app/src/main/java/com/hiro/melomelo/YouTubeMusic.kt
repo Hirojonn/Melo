@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -428,6 +429,26 @@ internal object YouTubeMusic {
     @Volatile
     private var cachedSignatureTimestamp: Int? = null
 
+    // Resolved stream URLs stay valid for hours. Keeping them for a short
+    // window makes repeats, prefetched picks and app restarts start at once.
+    private const val STREAM_CACHE_TTL_MS = 25 * 60_000L
+    private val streamCache =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val prefetching = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Warm the stream cache in the background so a later tap starts at once. */
+    suspend fun prefetchStream(videoId: String, context: Context?) {
+        if (videoId.isBlank()) return
+        val cached = streamCache[videoId]
+        if (cached != null && cached.second > System.currentTimeMillis()) return
+        if (!prefetching.add(videoId)) return
+        try {
+            resolveStream(videoId, context)
+        } finally {
+            prefetching.remove(videoId)
+        }
+    }
+
     /** Current player signature timestamp (from the live player JS), cached per process. */
     private suspend fun signatureTimestamp(videoId: String): Int {
         cachedSignatureTimestamp?.let { return it }
@@ -472,18 +493,80 @@ internal object YouTubeMusic {
      * is probed with a range read before it is handed to the player.
      */
     suspend fun resolveStream(videoId: String, context: Context?): Result<ResolvedStream> {
-        // Race the InnerTube client cascade against NewPipe extraction:
-        // whichever produces a verified stream first wins, instead of
-        // waiting for every client to fail before starting NewPipe.
+        streamCache[videoId]?.let { (url, expiresAt) ->
+            if (expiresAt > System.currentTimeMillis()) {
+                return Result.success(ResolvedStream(url))
+            }
+            streamCache.remove(videoId, url to expiresAt)
+        }
+        // Race every resolver in parallel (WEB_REMIX + PO token, both
+        // ANDROID_VR clients, ANDROID_MUSIC, NewPipe): the first verified
+        // stream wins. The old sequential cascade waited for each failing
+        // client in turn, which made the first play take many seconds.
         val resolved = try {
             coroutineScope {
-                val innertubeDeferred = async { resolveInnertubeCascade(videoId, context) }
-                val newPipeDeferred = async { resolveNewPipe(videoId).getOrNull() }
-                val (first, firstIsInnertube) = select {
-                    innertubeDeferred.onAwait { it to true }
-                    newPipeDeferred.onAwait { it to false }
+                val candidates = mutableListOf<Deferred<ResolvedStream?>>()
+                if (context != null) {
+                    candidates += async { resolveWebRemix(videoId, context).getOrNull() }
                 }
-                first ?: if (firstIsInnertube) newPipeDeferred.await() else innertubeDeferred.await()
+                candidates += async {
+                    resolveWithClient(
+                        videoId = videoId,
+                        clientName = "ANDROID_VR",
+                        clientVersion = "1.65.10",
+                        clientNumber = "28",
+                        userAgent = VR_USER_AGENT,
+                        apiKey = BuildConfig.YOUTUBE_VR_IOS_API_KEY,
+                        extraHeaders = mapOf("User-Agent" to VR_USER_AGENT),
+                        deviceMake = "Apple",
+                        deviceModel = "iPhone16,2",
+                        osName = "iOS",
+                        osVersion = "18.5.0",
+                    ).getOrNull()
+                }
+                candidates += async {
+                    resolveWithClient(
+                        videoId = videoId,
+                        clientName = "ANDROID_VR",
+                        clientVersion = "1.43.32",
+                        clientNumber = "28",
+                        userAgent = "com.google.android.apps.youtube.vr.oculus/1.43.32 " +
+                            "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
+                        apiKey = BuildConfig.YOUTUBE_VR_QUEST_API_KEY,
+                        extraHeaders = mapOf(
+                            "User-Agent" to "com.google.android.apps.youtube.vr.oculus/1.43.32 " +
+                                "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
+                        ),
+                        deviceMake = "Oculus",
+                        deviceModel = "Quest 3",
+                    ).getOrNull()
+                }
+                candidates += async {
+                    resolveWithClient(
+                        videoId = videoId,
+                        clientName = "ANDROID_MUSIC",
+                        clientVersion = "7.27.52",
+                        clientNumber = "67",
+                        userAgent = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip",
+                        apiKey = API_KEY,
+                        extraHeaders = YtAuthStore.authHeaders(context),
+                        deviceMake = "Google",
+                        deviceModel = "Pixel 8",
+                        androidSdkVersion = 34,
+                    ).getOrNull()
+                }
+                candidates += async { resolveNewPipe(videoId).getOrNull() }
+                var winner: ResolvedStream? = null
+                val remaining = candidates.toMutableList()
+                while (winner == null && remaining.isNotEmpty()) {
+                    val finished = select<Deferred<ResolvedStream?>> {
+                        remaining.forEach { deferred -> deferred.onAwait { deferred } }
+                    }
+                    remaining.remove(finished)
+                    winner = finished.await()
+                }
+                candidates.forEach { it.cancel() }
+                winner
             }
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
@@ -491,56 +574,12 @@ internal object YouTubeMusic {
             null
         }
         return if (resolved != null) {
+            if (streamCache.size >= 96) streamCache.clear()
+            streamCache[videoId] = resolved.url to (System.currentTimeMillis() + STREAM_CACHE_TTL_MS)
             Result.success(resolved)
         } else {
             Result.failure(IllegalStateException("YouTube playback unavailable for this track."))
         }
-    }
-
-    private suspend fun resolveInnertubeCascade(videoId: String, context: Context?): ResolvedStream? {
-        if (context != null) {
-            resolveWebRemix(videoId, context).getOrNull()?.let { return it }
-        }
-        resolveWithClient(
-            videoId = videoId,
-            clientName = "ANDROID_VR",
-            clientVersion = "1.65.10",
-            clientNumber = "28",
-            userAgent = VR_USER_AGENT,
-            apiKey = BuildConfig.YOUTUBE_VR_IOS_API_KEY,
-            extraHeaders = mapOf("User-Agent" to VR_USER_AGENT),
-            deviceMake = "Apple",
-            deviceModel = "iPhone16,2",
-            osName = "iOS",
-            osVersion = "18.5.0",
-        ).getOrNull()?.let { return it }
-        resolveWithClient(
-            videoId = videoId,
-            clientName = "ANDROID_VR",
-            clientVersion = "1.43.32",
-            clientNumber = "28",
-            userAgent = "com.google.android.apps.youtube.vr.oculus/1.43.32 " +
-                "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
-            apiKey = BuildConfig.YOUTUBE_VR_QUEST_API_KEY,
-            extraHeaders = mapOf(
-                "User-Agent" to "com.google.android.apps.youtube.vr.oculus/1.43.32 " +
-                    "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
-            ),
-            deviceMake = "Oculus",
-            deviceModel = "Quest 3",
-        ).getOrNull()?.let { return it }
-        return resolveWithClient(
-            videoId = videoId,
-            clientName = "ANDROID_MUSIC",
-            clientVersion = "7.27.52",
-            clientNumber = "67",
-            userAgent = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip",
-            apiKey = API_KEY,
-            extraHeaders = YtAuthStore.authHeaders(context),
-            deviceMake = "Google",
-            deviceModel = "Pixel 8",
-            androidSdkVersion = 34,
-        ).getOrNull()
     }
 
     /**
