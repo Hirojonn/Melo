@@ -1,4 +1,4 @@
-package com.hiro.melomelo
+package com.hiro.melomelo.ui
 
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState

@@ -116,11 +116,35 @@ internal object AddonClient {
     )
 
     fun normalizeBase(raw: String): String {
-        var url = raw.trim()
-        if (url.endsWith("/manifest.json", ignoreCase = true)) {
-            url = url.dropLast("/manifest.json".length)
+        val input = raw.trim().substringBefore('#')
+        val query = input.substringAfter('?', "")
+        val path = input.substringBefore('?').trimEnd('/')
+        val root = if (path.endsWith("/manifest.json", true)) path.dropLast("/manifest.json".length).trimEnd('/') else path
+        val normalized = runCatching {
+            val uri = java.net.URI(root)
+            val host = requireNotNull(uri.host).lowercase()
+            require(uri.rawUserInfo == null)
+            val port = if (uri.port < 0 || (uri.scheme.equals("https", true) && uri.port == 443)) "" else ":${uri.port}"
+            "${uri.scheme.lowercase()}://$host$port${uri.rawPath}"
+        }.getOrDefault(root)
+        return if (query.isEmpty()) normalized else "$normalized?$query"
+    }
+
+    internal fun checkedBase(raw: String): String {
+        val base = normalizeBase(raw)
+        val uri = runCatching { java.net.URI(base) }.getOrNull()
+        require(uri != null && uri.scheme == "https" && !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null && uri.port in -1..65535 && uri.port != 0) {
+            "Use an HTTPS source or manifest link without a username or password."
         }
-        return url.trimEnd('/')
+        return base
+    }
+
+    /** Append the resource to the path, preserving opaque query keys on every request. */
+    internal fun endpoint(raw: String, resource: String, params: Map<String, String> = emptyMap()): String {
+        val base = checkedBase(raw)
+        val query = listOf(base.substringAfter('?', ""), buildQuery(params)).filter(String::isNotBlank).joinToString("&")
+        return base.substringBefore('?') + "/" + resource + if (query.isBlank()) "" else "?$query"
     }
 
     fun loadConfigs(context: Context): List<AddonConfig> {
@@ -162,53 +186,50 @@ internal object AddonClient {
         return merged
     }
 
-    /**
-     * Adds one online source from a user-entered URL and persists it.
-     *
-     * Built-in sources (Qobuz Hi-Fi, Monochrome FLAC) are native code, so
-     * their URLs are recognised and re-added with their fixed identity even
-     * though their servers do not serve a BitChord manifest. Other sources
-     * use their manifest when reachable and still get added with a default
-     * name/quality when the manifest is missing, so any online source can be
-     * added.
-     */
-    suspend fun addSource(
-        context: Context,
-        rawUrl: String,
-        nameOverride: String? = null,
-    ): Result<AddonConfig> = runCatching {
-        val url = normalizeBase(rawUrl)
-        require(url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
-            "Enter a valid http(s) source URL."
-        }
-        val existing = loadConfigs(context)
-        val builtin = BUILT_IN_CONFIGS.firstOrNull {
-            normalizeBase(it.baseUrl).equals(url, ignoreCase = true)
-        }
-        if (builtin != null) {
-            if (existing.any { it.id == builtin.id || normalizeBase(it.baseUrl).equals(url, ignoreCase = true) }) {
-                error("That online source is already added.")
+    /** Validate before committing. Native providers have fixed identities and no HTTP manifest. */
+    suspend fun inspectSource(raw: String): Result<Pair<String, AddonManifest>> = runCatching {
+        val base = checkedBase(raw)
+        val builtin = BUILT_IN_CONFIGS.firstOrNull { it.baseUrl == base }
+        val manifest = if (builtin != null) {
+            AddonManifest(builtin.name, listOf("lossless" to "Lossless"), "lossless", "quality", emptyMap())
+        } else {
+            fetchManifest(base).getOrElse { cause ->
+                when (cause) {
+                    is kotlinx.coroutines.CancellationException -> throw cause
+                    is java.net.SocketTimeoutException -> error("Source timed out. Try again.")
+                    is java.io.IOException -> error("Can’t reach the source. Check the address and connection.")
+                    is IllegalStateException -> throw cause
+                    else -> error("Expected a BitChord manifest. Check the source link.")
+                }
             }
-            val config = builtin.copy(
-                name = nameOverride?.takeIf { it.isNotBlank() } ?: builtin.name,
-                enabled = true,
-            )
-            saveConfigs(context, existing + config)
-            return@runCatching config
         }
-        if (existing.any { normalizeBase(it.baseUrl).equals(url, ignoreCase = true) }) {
-            error("That online source is already added.")
+        base to manifest
+    }
+
+    @Synchronized
+    fun saveSource(
+        context: Context, base: String, manifest: AddonManifest, quality: String, name: String? = null,
+        editingId: String? = null,
+    ): AddonConfig {
+        val existing = loadConfigs(context)
+        val builtin = BUILT_IN_CONFIGS.firstOrNull { it.baseUrl == base }
+        val previous = existing.firstOrNull { it.id == editingId }
+        require(editingId == null || previous != null) { "That source has been removed." }
+        require(existing.none { it.id != editingId && (normalizeBase(it.baseUrl) == base || it.id == builtin?.id) }) {
+            "That source is already in Settings. Enable it or change its quality there."
         }
-        val manifest = fetchManifest(url).getOrNull()
         val config = AddonConfig(
-            name = nameOverride?.takeIf { it.isNotBlank() } ?: manifest?.name ?: defaultSourceName(url),
-            baseUrl = url,
-            quality = manifest?.defaultQuality ?: "lossless",
-            qualityKey = manifest?.qualityKey ?: "quality",
-            settings = manifest?.settingsDefaults ?: emptyMap(),
+            id = builtin?.id ?: previous?.id ?: UUID.randomUUID().toString(),
+            name = name?.takeIf(String::isNotBlank) ?: previous?.name ?: manifest.name,
+            baseUrl = base,
+            enabled = previous?.enabled ?: true,
+            quality = manifest.qualityOptions.firstOrNull { it.first == quality }?.first ?: manifest.defaultQuality,
+            qualityKey = manifest.qualityKey,
+            settings = manifest.settingsDefaults,
         )
-        saveConfigs(context, existing + config)
-        config
+        saveConfigs(context, if (previous == null) existing + config
+            else existing.map { if (it.id == previous.id) config else it })
+        return config
     }
 
     /** Friendly fallback name from a source URL's host (e.g. "Muzo"). */
@@ -329,9 +350,20 @@ internal object AddonClient {
     }
 
     suspend fun fetchManifest(baseUrl: String): Result<AddonManifest> = runCatching {
-        val json = JSONObject(httpGet("${normalizeBase(baseUrl)}/manifest.json"))
-        json.optString("error").takeIf { it.isNotBlank() }?.let { throw IllegalStateException(it) }
-        val name = json.optString("name").ifBlank { json.optString("id", "Addon") }
+        parseManifest(JSONObject(httpGet(endpoint(baseUrl, "manifest.json"), 8_000)))
+    }
+
+    internal fun parseManifest(json: JSONObject): AddonManifest {
+        check(json.isNull("error") || json.optString("error").isBlank()) { "Source rejected the manifest request." }
+        val name = json.optString("name").ifBlank { json.optString("id") }
+        check(name.isNotBlank() && name != "null" && listOf("settings", "resources", "version", "id")
+            .any { !json.isNull(it) }) { "This link isn’t a BitChord audio source." }
+        json.optJSONArray("resources")?.let { resources ->
+            val provided = (0 until resources.length()).map {
+                resources.optJSONObject(it)?.optString("name") ?: resources.optString(it)
+            }
+            check("search" in provided && "stream" in provided) { "This source needs both search and stream support." }
+        }
         var options = emptyList<Pair<String, String>>()
         var defaultQuality = "lossless"
         var qualityKey = "quality"
@@ -341,7 +373,7 @@ internal object AddonClient {
             for (i in 0 until settings.length()) {
                 val setting = settings.optJSONObject(i) ?: continue
                 val key = setting.optString("key").takeIf { it.isNotBlank() } ?: continue
-                val declaredDefault = setting.opt("default")?.toString()?.takeIf { it.isNotBlank() }
+                val declaredDefault = setting.opt("default")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
                 if (declaredDefault != null) settingsDefaults[key] = declaredDefault
                 if (key.contains("quality", ignoreCase = true)) {
                     qualityKey = key
@@ -349,7 +381,7 @@ internal object AddonClient {
                     val opts = setting.optJSONArray("options")
                     if (opts != null) {
                         options = (0 until opts.length()).mapNotNull { j ->
-                            val option = opts.optJSONObject(j) ?: return@mapNotNull null
+                            val option = opts.optJSONObject(j) ?: return@mapNotNull (opts.opt(j) as? String)?.takeIf { it.isNotBlank() }?.let { it to it }
                             val value = option.opt("value")?.toString()?.takeIf { it.isNotBlank() }
                                 ?: return@mapNotNull null
                             value to option.optString("label", value)
@@ -358,9 +390,9 @@ internal object AddonClient {
                 }
             }
         }
-        if (options.isEmpty()) options = listOf("lossless" to "Lossless")
+        if (options.isEmpty()) options = listOf(defaultQuality to defaultQuality)
         if (options.none { it.first == defaultQuality }) defaultQuality = options.first().first
-        AddonManifest(
+        return AddonManifest(
             name = name,
             qualityOptions = options,
             defaultQuality = defaultQuality,
@@ -374,10 +406,8 @@ internal object AddonClient {
             "builtin:monochrome" -> return@runCatching searchMonochrome(config, query)
             "builtin:qobuz" -> return@runCatching searchQobuz(config, query)
         }
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val queryString = buildQuery(config.queryParams())
-        val json = JSONObject(httpGet("${config.baseUrl}/search?q=$encoded&$queryString"))
-        val tracks = json.optJSONArray("tracks") ?: JSONArray()
+        val json = JSONObject(httpGet(endpoint(config.baseUrl, "search", config.queryParams() + ("q" to query))))
+        val tracks = json.optJSONArray("tracks") ?: error("Source did not return a track list.")
         (0 until tracks.length()).mapNotNull { index ->
             val obj = tracks.optJSONObject(index) ?: return@mapNotNull null
             val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -388,7 +418,7 @@ internal object AddonClient {
                 title = obj.optString("title"),
                 artist = obj.optString("artist"),
                 album = obj.optString("album"),
-                durationMs = (obj.optDouble("duration", 0.0) * 1000).toLong(),
+                durationMs = obj.optLong("durationMs", (obj.optDouble("duration", 0.0) * 1000).toLong()),
                 artworkUrl = obj.optString("artworkURL").ifBlank { obj.optString("albumArtworkURL") }
                     .takeIf { it.isNotBlank() },
                 format = obj.optString("format").ifBlank { obj.optString("audioQuality") },
@@ -405,13 +435,11 @@ internal object AddonClient {
             "builtin:monochrome" -> return@runCatching resolveMonochrome(config, trackId)
             "builtin:qobuz" -> return@runCatching resolveQobuz(config, trackId)
         }
-        val cacheKey = config.id + "|" + trackId
+        val cacheKey = config.id + "|" + buildQuery(config.queryParams()) + "|" + trackId
         streamCache[cacheKey]?.let { (cached, expiresAt) ->
             if (expiresAt > System.currentTimeMillis()) return@runCatching cached
         }
-        val encodedId = URLEncoder.encode(trackId, "UTF-8")
-        val queryString = buildQuery(config.queryParams())
-        val json = JSONObject(httpGet("${config.baseUrl}/stream/$encodedId?$queryString"))
+        val json = JSONObject(httpGet(endpoint(config.baseUrl, "stream/${enc(trackId)}", config.queryParams())))
         val encrypted = json.opt("encrypted")
         val encryptedFlag = when (encrypted) {
             is Boolean -> encrypted
@@ -422,8 +450,8 @@ internal object AddonClient {
             else -> true
         }
         require(!encryptedFlag) { "Encrypted streams are not supported" }
-        val url = json.optString("url").takeIf { it.startsWith("http") }
-            ?: throw IllegalStateException(json.optString("error", "No playable stream"))
+        val url = json.optString("url").takeIf { it.startsWith("https://", true) }
+            ?: error("This source returned no playable HTTPS stream.")
         AddonStream(
             url = url,
             format = json.optString("format"),
@@ -590,9 +618,11 @@ internal object AddonClient {
             val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
                 ?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                val serverError = runCatching { JSONObject(body).optString("error") }
-                    .getOrNull()?.takeIf { it.isNotBlank() }
-                throw IllegalStateException(serverError ?: "HTTP $code")
+                throw IllegalStateException(when (code) {
+                    401, 403 -> "The source requires permission. Check the complete manifest link."
+                    404 -> "Source endpoint not found. Check the manifest link."
+                    else -> "Source returned HTTP $code."
+                })
             }
             body
         } finally {

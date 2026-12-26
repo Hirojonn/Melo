@@ -15,7 +15,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.DecoderReuseEvaluation
+import kotlinx.coroutines.delay
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -24,7 +24,6 @@ import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.media3.session.CommandButton
@@ -37,14 +36,10 @@ import kotlin.math.roundToInt
 
 /** Custom session command: swap the current track's source via standby-player crossfade. */
 internal const val MELO_SWAP_ACTION = "com.hiro.melomelo.SWAP_SOURCE"
-internal const val MELO_SWAP_URIS = "uris"
-internal const val MELO_SWAP_IDS = "ids"
-internal const val MELO_SWAP_TITLES = "titles"
-internal const val MELO_SWAP_ARTISTS = "artists"
-internal const val MELO_SWAP_ALBUMS = "albums"
-internal const val MELO_SWAP_ARTWORKS = "artworks"
-internal const val MELO_SWAP_INDEX = "index"
-internal const val MELO_SWAP_POSITION = "position"
+internal const val MELO_SWAP_URI = "melo_swap_uri"
+internal const val MELO_SWAP_EXPECTED_ID = "melo_swap_expected_id"
+
+internal const val MELO_SWAP_MANUAL = "melo_swap_manual"
 
 internal object AudioFidelity {
     const val PREFS_NAME = "melo_audio_fidelity"
@@ -59,13 +54,6 @@ internal object AudioFidelity {
     const val KEY_OUTPUT_MODE = "output_mode"
     const val KEY_OUTPUT_DEVICE_TYPE = "output_device_type"
     const val KEY_OUTPUT_DEVICE_NAME = "output_device_name"
-    const val KEY_CURRENT_FORMAT = "current_format_label"
-    const val KEY_DECODER_NAME = "audio_decoder_name"
-    const val KEY_INPUT_ENCODING = "audio_input_encoding"
-    const val KEY_INPUT_RATE = "audio_input_rate"
-    const val KEY_OUTPUT_ENCODING = "audio_output_encoding"
-    const val KEY_OUTPUT_RATE = "audio_output_rate"
-    const val KEY_OUTPUT_CHANNELS = "audio_output_channels"
     const val KEY_PLAYER_VOLUME = "player_volume"
     const val LOAD_MIN_BUFFER_MS = 15000
     const val LOAD_MAX_BUFFER_MS = 50000
@@ -76,7 +64,7 @@ internal object AudioFidelity {
         val codec = when {
             mime.contains("flac") -> "FLAC"
             mime.contains("mpeg") -> "MP3"
-            mime.contains("aac") -> "AAC"
+            mime.contains("aac") || mime.contains("mp4a") -> "AAC"
             mime.contains("opus") -> "Opus"
             mime.contains("vorbis") -> "Vorbis"
             mime.contains("wav") -> "WAV"
@@ -165,13 +153,12 @@ class PlaybackService : MediaSessionService() {
             args: android.os.Bundle,
         ): com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.SessionResult> {
             if (customCommand.customAction == MELO_SWAP_ACTION) {
-                val data = if (args.containsKey(MELO_SWAP_URIS)) args else customCommand.customExtras
                 // Complete only when the swap actually finishes (or aborts),
                 // so the client commits its queue entry on real success.
                 val result = com.google.common.util.concurrent.SettableFuture.create<
                     androidx.media3.session.SessionResult>()
                 swapScope.launch {
-                    val succeeded = runCatching { performSmoothSwap(session, data) }
+                    val succeeded = runCatching { performSmoothSwap(session, args) }
                         .getOrDefault(false)
                     result.set(
                         androidx.media3.session.SessionResult(
@@ -195,9 +182,6 @@ class PlaybackService : MediaSessionService() {
     private val preferences: SharedPreferences by lazy {
         getSharedPreferences(AudioFidelity.PREFS_NAME, Context.MODE_PRIVATE)
     }
-    // Only react to audio settings. Analytics keys (format, decoder, rates)
-    // are written into the same file while music plays; reacting to them
-    // re-applied the output device and effects mid-track for no reason.
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == AudioFidelity.KEY_EQ_PRESET || key == AudioFidelity.KEY_BASS_BOOST) {
             applyFidelity()
@@ -226,95 +210,38 @@ class PlaybackService : MediaSessionService() {
             applyFidelity()
         }
     }
-    private var swapTransitionPending = false
-    private var outputIsUsb = false
+    private val probes = mutableMapOf<ExoPlayer, AudioProbe>()
     private var externalAudioConnected = false
 
     private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) = publishPipeline()
+
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             applyFidelity()
         }
 
         override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
-            // Every track change resets the quality label to Original,
-            // except the swap handoff itself (performSmoothSwap writes
-            // Enhanced right after setPlayer).
-            if (swapTransitionPending) {
-                swapTransitionPending = false
-            } else {
-                writeEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
-            }
+            writeEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
         }
     }
 
-    /** Single writer for the player's quality-label state + format text. */
-    private fun writeEnhanceState(state: String, formatLabel: String? = null) {
-        val editor = preferences.edit().putString(AudioFidelity.KEY_ENHANCE_STATE, state)
-        if (!formatLabel.isNullOrBlank()) {
-            editor.putString(AudioFidelity.KEY_CURRENT_FORMAT, formatLabel)
-        } else if (state == AudioFidelity.ENHANCE_ORIGINAL) {
-            // Track change back to the original source: never show the old
-            // lossless format label on the next YouTube track.
-            editor.remove(AudioFidelity.KEY_CURRENT_FORMAT)
-        }
-        editor.apply()
+    // Only the audible player may reset the source label. Preparing or
+    // clearing a standby player also fires onMediaItemTransition.
+    private fun handOff(session: MediaSession, old: ExoPlayer, next: ExoPlayer) {
+        session.setPlayer(next)
+        old.removeListener(playerListener)
+        next.addListener(playerListener)
+        publishPipeline()
     }
 
-    private fun formatLabelFor(player: ExoPlayer?, enhanced: Boolean = false): String? {
-        val label = player?.audioFormat?.let { AudioFidelity.describeFormat(it) }
-            ?.takeIf { it.isNotBlank() } ?: return null
-        return if (enhanced && outputIsUsb) "$label • DAC" else label
-    }
-    private fun putPref(key: String, value: Any?) {
-        val current = preferences.all[key]
-        if (current == value) return
-        val editor = preferences.edit()
-        when (value) {
-            null -> editor.remove(key)
-            is String -> editor.putString(key, value)
-            is Int -> editor.putInt(key, value)
-            else -> return
-        }
-        editor.apply()
+    private fun writeEnhanceState(state: String) {
+        preferences.edit().putString(AudioFidelity.KEY_ENHANCE_STATE, state).apply()
     }
 
-    private val analyticsListener = object : AnalyticsListener {
-        override fun onAudioInputFormatChanged(
-            eventTime: AnalyticsListener.EventTime,
-            format: Format,
-            decoderReuseEvaluation: DecoderReuseEvaluation?,
-        ) {
-            val label = AudioFidelity.describeFormat(format)
-            if (label.isNotEmpty()) putPref(AudioFidelity.KEY_CURRENT_FORMAT, label)
-            putPref(AudioFidelity.KEY_INPUT_ENCODING, format.pcmEncoding)
-            putPref(AudioFidelity.KEY_INPUT_RATE, format.sampleRate)
-        }
-
-        override fun onAudioDecoderInitialized(
-            eventTime: AnalyticsListener.EventTime,
-            decoderName: String,
-            decoderInitializationElapsedMs: Long,
-        ) {
-            putPref(AudioFidelity.KEY_DECODER_NAME, decoderName)
-        }
-
-        override fun onAudioDecoderInitialized(
-            eventTime: AnalyticsListener.EventTime,
-            decoderName: String,
-            decoderInitializationElapsedMs: Long,
-            format: Long,
-        ) {
-            putPref(AudioFidelity.KEY_DECODER_NAME, decoderName)
-        }
-
-        override fun onAudioTrackInitialized(
-            eventTime: AnalyticsListener.EventTime,
-            audioTrackConfig: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig,
-        ) {
-            putPref(AudioFidelity.KEY_OUTPUT_ENCODING, audioTrackConfig.encoding)
-            putPref(AudioFidelity.KEY_OUTPUT_RATE, audioTrackConfig.sampleRate)
-            putPref(AudioFidelity.KEY_OUTPUT_CHANNELS, Integer.bitCount(audioTrackConfig.channelConfig))
-        }
+    private fun publishPipeline() {
+        val active = mediaSession?.player as? ExoPlayer ?: return
+        val snapshot = probes[active]?.snapshot(active, equalizer != null || bassBoost != null) ?: return
+        audioPipeline.value = snapshot
     }
 
     override fun onCreate() {
@@ -323,7 +250,6 @@ class PlaybackService : MediaSessionService() {
         preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
         (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
             ?.registerAudioDeviceCallback(audioDeviceCallback, null)
-        val renderersFactory = MeloRenderersFactory(this)
         // Tuned buffering for local hi-res files on mid-range SoCs: preload
         // well ahead (smooth next-track), but cap total bytes so 192kHz float
         // streams can't balloon memory.
@@ -362,7 +288,8 @@ class PlaybackService : MediaSessionService() {
             androidx.media3.extractor.DefaultExtractorsFactory(),
         )
         createPlayer = {
-            ExoPlayer.Builder(this, renderersFactory)
+            val probe = AudioProbe(::publishPipeline)
+            ExoPlayer.Builder(this, MeloRenderersFactory(this, probe))
                 .setMediaSourceFactory(mediaSourceFactory)
                 .setLoadControl(makeLoadControl())
                 .setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -370,12 +297,13 @@ class PlaybackService : MediaSessionService() {
                 .setWakeMode(C.WAKE_MODE_LOCAL)
                 .build()
                 .also { created ->
-                    created.addListener(playerListener)
-                    created.addAnalyticsListener(analyticsListener)
+                    probes[created] = probe
+                    created.addAnalyticsListener(probe)
                     created.volume = userVolume()
                 }
         }
         val player = createPlayer!!.invoke()
+        player.addListener(playerListener)
         val sessionIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -467,6 +395,7 @@ class PlaybackService : MediaSessionService() {
             val nextPlayer = standbyPlayer ?: createPlayer?.invoke()?.also { standbyPlayer = it }
                 ?: return
             standby = nextPlayer
+            applyOutputDevice()
             nextPlayer.setAudioAttributes(AudioAttributes.DEFAULT, false)
             nextPlayer.repeatMode = active.repeatMode
             nextPlayer.shuffleModeEnabled = false
@@ -532,7 +461,7 @@ class PlaybackService : MediaSessionService() {
             active.volume = 0f
             nextPlayer.volume = baseVolume
             nextPlayer.setAudioAttributes(AudioAttributes.DEFAULT, true)
-            session.setPlayer(nextPlayer)
+            handOff(session, active, nextPlayer)
             handedOff = true
             standby = null
             active.stop()
@@ -544,7 +473,6 @@ class PlaybackService : MediaSessionService() {
             applyOutputDevice()
             writeEnhanceState(
                 AudioFidelity.ENHANCE_ORIGINAL,
-                formatLabelFor(nextPlayer),
             )
             android.util.Log.d("Crossfade", "track crossfade complete at index $nextIndex")
         } catch (error: Exception) {
@@ -568,7 +496,7 @@ class PlaybackService : MediaSessionService() {
     /**
      * BitChord-style two-player handoff: the standby player preloads the
      * replacement source at the live position while the active player
-     * keeps playing; then an equal-power crossfade and a session player
+     * keeps playing; then a short crossfade and a session player
      * swap hand over without any audible stop. Bails out cleanly if the
      * user skipped during preparation (stale expected media id), so a
      * late swap can never pull playback back to the previous song.
@@ -579,144 +507,113 @@ class PlaybackService : MediaSessionService() {
         var active: ExoPlayer? = null
         var standby: ExoPlayer? = null
         var done = false
+        val expectedId = args.getString(MELO_SWAP_EXPECTED_ID)
         try {
             val old = session.player as? ExoPlayer ?: return false
             active = old
-            val expectedId = args.getString("melo_swap_expected_id") ?: return false
-            fun stale() = old.currentMediaItem?.mediaId != expectedId
+            val original = old.currentMediaItem ?: return false
+            val uri = args.getString(MELO_SWAP_URI) ?: return false
+            if (expectedId != original.mediaId) return false
+            val manual = args.getBoolean(MELO_SWAP_MANUAL)
+            val playing = old.isPlaying
+            if (!playing && (!manual || old.playWhenReady)) return false
+            fun stale() = session.player !== old || old.currentMediaItem != original ||
+                old.isPlaying != playing || old.playWhenReady != playing
             if (stale()) return false
-            // Never switch before YouTube is actually playing, and never
-            // switch while the user has paused (the fade would fight pause).
-            if (!old.playWhenReady || !old.isPlaying) return false
             writeEnhanceState(AudioFidelity.ENHANCE_ENHANCING)
 
             val next = standbyPlayer ?: createPlayer?.invoke()?.also { standbyPlayer = it } ?: return false
             standby = next
+            applyOutputDevice()
 
-            val uris = args.getStringArrayList(MELO_SWAP_URIS) ?: return false
-            val ids = args.getStringArrayList(MELO_SWAP_IDS) ?: return false
-            val swapIndex = args.getInt(MELO_SWAP_INDEX)
-            val uri = uris.getOrNull(swapIndex) ?: return false
-            val newId = ids.getOrNull(swapIndex) ?: return false
-            val index = old.currentMediaItemIndex
-
-            // Copy the live timeline so resolved URIs aren't overwritten
-            val items = (0 until old.mediaItemCount).map { i ->
-                val item = old.getMediaItemAt(i)
-                if (i != index) item else item.buildUpon()
-                    .setMediaId(newId)
-                    .setUri(android.net.Uri.parse(uri))
-                    .setMimeType(null)
-                    .setCustomCacheKey(null)
-                    .build()
-            }
-
+            // Prepare only this recording. Related songs and prefetched URLs
+            // can arrive while it buffers, so copy the live queue at handoff.
+            val replacement = original.buildUpon()
+                .setUri(android.net.Uri.parse(uri))
+                .setMimeType(null)
+                .setCustomCacheKey(null)
+                .build()
             next.setAudioAttributes(AudioAttributes.DEFAULT, false)
-            // Paused audition: seek to the LIVE position and buffer to READY
-            // there first. Seeking a playing standby rebuffers past the
-            // buffered range and was the audible-stop bug.
-            next.setMediaItems(items, index, old.currentPosition)
+            next.repeatMode = Player.REPEAT_MODE_OFF
+            next.shuffleModeEnabled = false
+            next.playbackParameters = old.playbackParameters
             next.volume = 0f
             next.playWhenReady = false
+            next.setMediaItem(replacement, old.currentPosition)
             next.prepare()
 
-            val deadline = System.currentTimeMillis() + 8_000
-            while (next.playbackState != Player.STATE_READY && System.currentTimeMillis() < deadline) {
-                kotlinx.coroutines.delay(100)
-                if (stale() || !old.playWhenReady) return false
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+            suspend fun awaitReady(): Boolean {
+                while (next.playbackState != Player.STATE_READY || next.audioFormat == null) {
+                    if (next.playerError != null || stale() ||
+                        android.os.SystemClock.elapsedRealtime() >= deadline
+                    ) return false
+                    delay(20)
+                }
+                return !stale()
             }
-            if (next.playbackState != Player.STATE_READY) return false
+            if (!awaitReady()) return false
+            if (!manual && !isLosslessAudio(next.audioFormat?.sampleMimeType)) return false
 
-            // BitChord/ReChord key: prove against the decoder's actual format,
-            // not the addon/HTTP MIME or a guessed URL suffix. The silent
-            // standby has prepared by here, so a lossy transcode advertised as
-            // FLAC cannot be handed to the audible deck.
-            val nextMime = next.audioFormat?.sampleMimeType
-            val httpUpgrade = uri.startsWith("http://") || uri.startsWith("https://")
-            if (httpUpgrade && nextMime != null) {
-                val losslessMime = nextMime.contains("flac", ignoreCase = true) ||
-                    nextMime.contains("alac", ignoreCase = true) ||
-                    nextMime.contains("pcm", ignoreCase = true) ||
-                    nextMime.contains("wav", ignoreCase = true)
-                val oggOpus = nextMime.contains("opus", ignoreCase = true) ||
-                    nextMime.contains("ogg", ignoreCase = true)
-                if (oggOpus || (!losslessMime && nextMime.contains("audio/", ignoreCase = true))) {
-                    android.util.Log.d("Upgrade", "standby decoded lossy/unknown mime=$nextMime, aborting")
-                    return false
+            // Catch up after network buffering. A user seek or a slow second seek
+            // must never pull the song back to the time the switch was requested.
+            fun aligned() = kotlin.math.abs(next.currentPosition - old.currentPosition) <= 100L
+            for (attempt in 1..3) {
+                if (kotlin.math.abs(next.currentPosition - old.currentPosition) <= 25L) break
+                // Allow a slower network seek to complete ahead of the live clock.
+                // The old source continues playing while we wait to meet it.
+                val lead = if (playing) (attempt - 1) * 450L else 0L
+                next.seekTo(old.currentPosition + lead)
+                if (!awaitReady()) return false
+                while (playing && next.currentPosition - old.currentPosition in 16L..1_000L) {
+                    if (stale() || android.os.SystemClock.elapsedRealtime() >= deadline) return false
+                    delay(10)
                 }
             }
-
-            // Re-seek (still paused) to the live position — old kept playing
-            // during prepare, so the standby is behind by that much — and wait
-            // until it is READY *at that position* before any audible cut.
-            if (stale() || !old.playWhenReady) return false
-            next.seekTo(old.currentPosition)
-            val syncDeadline = System.currentTimeMillis() + 8_000
-            while (next.playbackState != Player.STATE_READY && System.currentTimeMillis() < syncDeadline) {
-                kotlinx.coroutines.delay(100)
-                if (stale() || !old.playWhenReady) return false
+            if (!aligned() || stale()) return false
+            if (playing) {
+                next.play()
+                while (!next.isPlaying) {
+                    if (next.playerError != null || stale() ||
+                        android.os.SystemClock.elapsedRealtime() >= deadline
+                    ) return false
+                    delay(10)
+                }
+                // Matching recordings can be correlated. Complementary gains
+                // avoid both a hole in the middle and a peak above user volume.
+                for (step in 1..12) {
+                    if (stale() || !next.isPlaying || !aligned()) return false
+                    val mix = sourceMix(step / 12f)
+                    val volume = userVolume()
+                    old.volume = volume * (1f - mix)
+                    next.volume = volume * mix
+                    delay(15)
+                }
             }
-            if (next.playbackState != Player.STATE_READY) return false
-            if (stale() || !old.playWhenReady) return false
+            if (stale() || !aligned() || next.isPlaying != playing) return false
+            next.volume = userVolume()
 
-            val baseVolume = userVolume()
-            // Fade the current source out first while the new one stays
-            // muted, so both songs are never heard at the same time.
-            for (step in 1..10) {
-                if (stale() || !old.playWhenReady) return false
-                old.volume = baseVolume * (1f - step / 10f)
-                kotlinx.coroutines.delay(20)
-            }
-            old.volume = 0f
-            if (stale() || !old.playWhenReady) return false
-            // Start the new source muted, hand over, then fade it in.
-            next.volume = 0f
-            next.playWhenReady = true
-            kotlinx.coroutines.delay(60)
-            if (stale() || !old.playWhenReady) return false
-            for (step in 1..10) {
-                if (stale() || !old.playWhenReady) return false
-                next.volume = baseVolume * (step / 10f)
-                kotlinx.coroutines.delay(20)
-            }
-            next.volume = baseVolume
-            if (stale() || old.mediaItemCount != next.mediaItemCount) return false
-
-            // Pick up anything prefetched while we were preparing
-            for (i in 0 until old.mediaItemCount) {
-                if (i != index) next.replaceMediaItem(i, old.getMediaItemAt(i))
+            // No suspension between this snapshot and setPlayer. Changes to
+            // either side of the current track cannot invalidate a ready swap.
+            val index = old.currentMediaItemIndex
+            if (index > 0) next.addMediaItems(0, (0 until index).map(old::getMediaItemAt))
+            if (index + 1 < old.mediaItemCount) {
+                next.addMediaItems((index + 1 until old.mediaItemCount).map(old::getMediaItemAt))
             }
             next.repeatMode = old.repeatMode
             next.shuffleModeEnabled = old.shuffleModeEnabled
-            next.playbackParameters = old.playbackParameters
-            next.playWhenReady = old.playWhenReady
-            next.volume = baseVolume
             next.setAudioAttributes(AudioAttributes.DEFAULT, true)
-            swapTransitionPending = true
-            session.setPlayer(next)
+            handOff(session, old, next)
             done = true
             old.stop()
             old.clearMediaItems()
             standbyPlayer = old
             applyFidelity()
             applyOutputDevice()
-            // Wait briefly for the decoder to expose its output format so the
-            // status badge shows full details instead of just the source name.
-            val formatDeadline = System.currentTimeMillis() + 2000
-            while (next.audioFormat == null && System.currentTimeMillis() < formatDeadline) {
-                kotlinx.coroutines.delay(50)
-            }
             writeEnhanceState(
-                AudioFidelity.ENHANCE_ENHANCED,
-                formatLabelFor(next, enhanced = true),
+                if (isLosslessAudio(next.audioFormat?.sampleMimeType)) AudioFidelity.ENHANCE_ENHANCED
+                else AudioFidelity.ENHANCE_ORIGINAL,
             )
-            // Handoff is complete. Clear the pending flag shortly after so it
-            // cannot swallow the next real track change and keep the old
-            // FLAC/DAC label on the following YouTube track.
-            swapScope.launch {
-                kotlinx.coroutines.delay(300)
-                swapTransitionPending = false
-            }
             return true
         } catch (error: Exception) {
             android.util.Log.d("Upgrade", "standby swap failed: ${error.message}")
@@ -726,11 +623,9 @@ class PlaybackService : MediaSessionService() {
                 standby?.stop()
                 standby?.clearMediaItems()
                 standby?.volume = userVolume()
-                // Never leave the label stuck on Enhancing after an abort.
-                writeEnhanceState(
-                    AudioFidelity.ENHANCE_ORIGINAL,
-                    formatLabelFor(active),
-                )
+                if (active?.currentMediaItem?.mediaId == expectedId) {
+                    writeEnhanceState(AudioFidelity.ENHANCE_ORIGINAL)
+                }
             }
             swapping = false
         }
@@ -755,6 +650,9 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         crossfadeJob?.cancel()
         swapScope.cancel()
+        probes.values.forEach { it.close() }
+        probes.clear()
+        audioPipeline.value = PipelineStatus()
         standbyPlayer?.release()
         standbyPlayer = null
         preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
@@ -762,7 +660,6 @@ class PlaybackService : MediaSessionService() {
             ?.unregisterAudioDeviceCallback(audioDeviceCallback)
         releaseEffects()
         mediaSession?.player?.removeListener(playerListener)
-        (mediaSession?.player as? ExoPlayer)?.removeAnalyticsListener(analyticsListener)
         mediaSession?.let { session ->
             session.player.release()
             session.release()
@@ -778,46 +675,17 @@ class PlaybackService : MediaSessionService() {
         val exoPlayer = mediaSession?.player as? ExoPlayer ?: return
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        fun isUsb(device: AudioDeviceInfo) =
-            device.type == AudioDeviceInfo.TYPE_USB_DEVICE || device.type == AudioDeviceInfo.TYPE_USB_HEADSET
         val savedType = preferences.getInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, -1)
         val savedName = preferences.getString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, null)
-        val picked = if (savedType < 0) {
-            null
-        } else {
-            outputs.firstOrNull {
-                it.type == savedType && (savedName.isNullOrEmpty() || it.productName?.toString() == savedName)
-            } ?: outputs.firstOrNull { it.type == savedType }
+        val picked = outputs.firstOrNull {
+            it.type == savedType && (savedName.isNullOrEmpty() || it.productName?.toString() == savedName)
         }
-        val usbDevice = outputs.firstOrNull(::isUsb)
-        val mode = preferences.getString(AudioFidelity.KEY_OUTPUT_MODE, "standard") ?: "standard"
-        // Auto mode follows the hardware: a connected USB DAC is picked
-        // automatically (also right after it is plugged in), otherwise the
-        // system routes to wired/Bluetooth/speaker. A manual pick is only
-        // forced in "exact" mode.
-        val device: AudioDeviceInfo? = when (mode) {
-            "usb" -> usbDevice ?: picked
-            "exact" -> picked ?: usbDevice
-            else -> usbDevice
-        }
-        outputIsUsb = device?.let(::isUsb) == true
-        externalAudioConnected = hasExternalAudioOutput()
+        val mode = preferences.getString(AudioFidelity.KEY_OUTPUT_MODE, null) ?: "auto"
+        val device = preferredOutput(mode, outputs.firstOrNull { it.type.isUsbAudio() }, picked)
         exoPlayer.setPreferredAudioDevice(device)
-        // Publish the auto-detected output so the UI shows the real device.
-        // Skipped in "exact" mode so a manual pick is never overwritten.
-        if (mode != "exact") {
-            val detectedType = device?.type ?: -1
-            val detectedName = device?.productName?.toString()
-            if (preferences.getInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, -1) != detectedType ||
-                preferences.getString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, null) != detectedName
-            ) {
-                val editor = preferences.edit()
-                    .putInt(AudioFidelity.KEY_OUTPUT_DEVICE_TYPE, detectedType)
-                if (detectedName != null) editor.putString(AudioFidelity.KEY_OUTPUT_DEVICE_NAME, detectedName)
-                else editor.remove(AudioFidelity.KEY_OUTPUT_DEVICE_NAME)
-                editor.apply()
-            }
-        }
+        standbyPlayer?.setPreferredAudioDevice(device)
+        externalAudioConnected = hasExternalAudioOutput()
+        publishPipeline()
     }
 
     /**
@@ -899,7 +767,9 @@ class PlaybackService : MediaSessionService() {
                 releaseBassBoost()
             }
         } catch (_: Exception) {
-            // Audio effects can be unavailable for some sessions/devices; playback continues.
+            releaseEffects()
+        } finally {
+            publishPipeline()
         }
     }
 
@@ -919,12 +789,7 @@ class PlaybackService : MediaSessionService() {
         effectSessionId = 0
     }
 
-    /**
-     * Sink with audio offload when the device/DSP supports it (PCM16/float at
-     * contents rates): the A55 cluster / audio DSP does the work instead of
-     * the A76 cores, and the sink falls back to a normal AudioTrack otherwise.
-     */
-    private inner class MeloRenderersFactory(context: Context) :
+    private inner class MeloRenderersFactory(context: Context, private val probe: AudioProbe) :
         DefaultRenderersFactory(context) {
         override fun buildAudioSink(
             context: Context,
@@ -934,6 +799,10 @@ class PlaybackService : MediaSessionService() {
             // Standard 16-bit integer mixer path only: float output distorted
             // the music on this phone (speaker, jack and USB DAC).
             return DefaultAudioSink.Builder(context)
+                .setAudioTrackProvider { config, attributes, sessionId ->
+                    DefaultAudioSink.AudioTrackProvider.DEFAULT
+                        .getAudioTrack(config, attributes, sessionId).also(probe::observe)
+                }
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 // Offload disabled: Samsung's offload DSP path garbles
                 // FLAC PCM/float streams (distorted audio) even though it

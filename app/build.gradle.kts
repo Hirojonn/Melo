@@ -44,8 +44,8 @@ android {
         applicationId = "com.hiro.melomelo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
         buildConfigField("String", "YOUTUBE_API_KEY", "\"${requiredApiKey("MELO_YOUTUBE_API_KEY")}\"")
         buildConfigField("String", "YOUTUBE_PO_TOKEN_API_KEY", "\"${requiredApiKey("MELO_YOUTUBE_PO_TOKEN_API_KEY")}\"")
         buildConfigField("String", "YOUTUBE_VR_IOS_API_KEY", "\"${requiredApiKey("MELO_YOUTUBE_VR_IOS_API_KEY")}\"")
@@ -75,6 +75,8 @@ android {
             )
         }
     }
+
+    testOptions.unitTests.isIncludeAndroidResources = true
 
     buildFeatures {
         compose = true
@@ -110,7 +112,14 @@ dependencies {
     // module on-device; see docs/performance.md).
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("io.coil-kt:coil-compose:2.7.0")
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }

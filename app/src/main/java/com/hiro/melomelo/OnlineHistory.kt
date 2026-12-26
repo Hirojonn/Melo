@@ -70,7 +70,7 @@ internal object OnlineHistory {
         val isRemote = isHttp || track.sourceVideoId != null ||
             track.addonTrackId != null || track.pendingAddonTrackId != null
         if (!isRemote || track.title.isBlank()) return
-        val isYouTubeStream = track.uri.host?.contains("googlevideo.com") == true
+        val isYouTubeStream = track.isYouTubeStream
         val entry = OnlineHistoryEntry(
             title = track.title,
             artist = track.artist,
@@ -88,10 +88,11 @@ internal object OnlineHistory {
                     track.pendingAddonSourceId == "builtin:qobuz" ||
                     track.addonSourceId == "builtin:qobuzdl" ||
                     track.pendingAddonSourceId == "builtin:qobuzdl" -> "Qobuz Hi-Fi"
-                isHttp -> "Online"
+                isHttp -> AddonClient.loadConfigs(context).firstOrNull { it.id == track.addonSourceId }?.name ?: "Online"
                 else -> "YouTube Music"
             },
-            format = if (isHttp && !isYouTubeStream) "FLAC" else "OPUS",
+            // The selected source alone doesn't prove the recording's format.
+            format = "",
         )
         val key = entryKey(entry)
         val entries = load(context).filterNot { entryKey(it) == key }

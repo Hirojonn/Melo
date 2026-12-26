@@ -1,10 +1,7 @@
 package com.hiro.melomelo
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.util.Log
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -20,71 +17,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import kotlin.math.abs
-
-/** Encrypted storage for the signed-in YouTube Music session cookies. */
-internal object YtAuthStore {
-    private const val FILE = "yt_auth"
-    private const val KEY_COOKIE = "cookie"
-    private const val KEY_SAPISID = "sapisid"
-    private const val KEY_EMAIL = "email"
-
-    private fun prefs(context: Context): SharedPreferences =
-        EncryptedSharedPreferences.create(
-            context,
-            FILE,
-            MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-
-    fun save(context: Context, cookieHeader: String, sapisid: String) {
-        runCatching {
-            prefs(context).edit()
-                .putString(KEY_COOKIE, cookieHeader)
-                .putString(KEY_SAPISID, sapisid)
-                .apply()
-        }
-    }
-
-    fun saveEmail(context: Context, email: String) {
-        runCatching { prefs(context).edit().putString(KEY_EMAIL, email).apply() }
-    }
-
-    fun email(context: Context): String? =
-        runCatching { prefs(context).getString(KEY_EMAIL, null) }.getOrNull()
-
-    fun cookieHeader(context: Context): String? =
-        runCatching { prefs(context).getString(KEY_COOKIE, null) }.getOrNull()
-
-    fun sapisid(context: Context): String? =
-        runCatching { prefs(context).getString(KEY_SAPISID, null) }.getOrNull()
-
-    fun isSignedIn(context: Context): Boolean = !sapisid(context).isNullOrBlank()
-
-    fun clear(context: Context) {
-        runCatching { prefs(context).edit().clear().apply() }
-    }
-
-    fun authHeaders(context: Context?): Map<String, String> {
-        if (context == null) return emptyMap()
-        val cookie = cookieHeader(context) ?: return emptyMap()
-        val headers = mutableMapOf(
-            "Cookie" to cookie,
-            "X-Goog-AuthUser" to "0",
-        )
-        sapisid(context)?.takeIf { it.isNotBlank() }?.let { sapisid ->
-            val timestamp = System.currentTimeMillis() / 1000
-            val origin = "https://music.youtube.com"
-            val hash = MessageDigest.getInstance("SHA-1")
-                .digest("$timestamp $sapisid $origin".toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-            headers["Authorization"] = "SAPISIDHASH ${timestamp}_$hash"
-        }
-        return headers
-    }
-}
 
 internal data class YtTrack(
     val videoId: String,
@@ -126,7 +59,7 @@ internal object YouTubeMusic {
             .put("params", "EgWKAQIIAw==")
             .toString()
         val json = JSONObject(
-            postJson("https://music.youtube.com/youtubei/v1/search", body, YtAuthStore.authHeaders(context)),
+            postJson("https://music.youtube.com/youtubei/v1/search", body),
         )
         json.optJSONObject("responseContext")?.optString("visitorData")
             ?.takeIf { it.isNotBlank() }?.let { lastVisitorData = it }
@@ -313,7 +246,7 @@ internal object YouTubeMusic {
             .put("playlistId", "RDAMVM$videoId")
             .toString()
         val json = JSONObject(
-            postJson("https://music.youtube.com/youtubei/v1/next", body, YtAuthStore.authHeaders(context)),
+            postJson("https://music.youtube.com/youtubei/v1/next", body),
         )
         val out = mutableListOf<YtTrack>()
         val seen = mutableSetOf<String>()
@@ -489,7 +422,7 @@ internal object YouTubeMusic {
     /**
      * Direct YouTube stream URL for [videoId], BitChord-style: try the
      * ANDROID_VR client first (mints direct googlevideo URLs without a PO
-     * token), then ANDROID_MUSIC with the signed-in session. Each candidate
+     * token), then ANDROID_MUSIC. Each candidate
      * is probed with a range read before it is handed to the player.
      */
     suspend fun resolveStream(videoId: String, context: Context?): Result<ResolvedStream> {
@@ -549,7 +482,7 @@ internal object YouTubeMusic {
                         clientNumber = "67",
                         userAgent = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip",
                         apiKey = API_KEY,
-                        extraHeaders = YtAuthStore.authHeaders(context),
+                        extraHeaders = emptyMap(),
                         deviceMake = "Google",
                         deviceModel = "Pixel 8",
                         androidSdkVersion = 34,
@@ -707,7 +640,7 @@ internal object YouTubeMusic {
             .put("racyCheckOk", true)
             .put("contentCheckOk", true)
             .toString()
-        val headers = YtAuthStore.authHeaders(context).toMutableMap().apply {
+        val headers = mutableMapOf<String, String>().apply {
             put("User-Agent", userAgent)
             put("Origin", "https://music.youtube.com")
             put("Referer", "https://music.youtube.com/")
@@ -896,25 +829,6 @@ internal object YouTubeMusic {
             }.getOrDefault(false)
         }
 
-    /** Best-effort account email for the signed-in session, for display in Settings. */
-    suspend fun fetchAccountEmail(context: Context): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            val connection = (URL("https://music.youtube.com/youtubei/v1/account/account_menu?key=$API_KEY&prettyPrint=false")
-                .openConnection() as HttpURLConnection).apply {
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                setRequestProperty("Origin", "https://music.youtube.com")
-                setRequestProperty("X-Goog-Api-Key", API_KEY)
-                YtAuthStore.authHeaders(context).forEach { (name, value) -> setRequestProperty(name, value) }
-            }
-            try {
-                val text = connection.inputStream.bufferedReader().use { it.readText() }
-                Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""").find(text)?.value
-            } finally {
-                connection.disconnect()
-            }
-        }.getOrNull()
-    }
 
     private suspend fun postJson(
         url: String,

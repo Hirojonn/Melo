@@ -4,15 +4,10 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.StrictMode
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -21,10 +16,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.hiro.melomelo.ui.LibraryUiState
+import com.hiro.melomelo.ui.MeloApp
+import com.hiro.melomelo.ui.PlayerActions
+import com.hiro.melomelo.ui.PlayerUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -34,6 +32,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        YouTubeAccount.restore(this)
         // Cap Coil caches: unmodified defaults let per-track poster preloads
         // accumulate ~100MB+ of graphics memory over a long skip session.
         coil.Coil.setImageLoader(
@@ -56,27 +55,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = true
-        setContent {
-            MaterialTheme(
-                colorScheme = lightColorScheme(
-                    background = Paper,
-                    surface = Paper,
-                    primary = Ink,
-                    onPrimary = Paper,
-                    secondary = Lime,
-                    onSecondary = Ink,
-                    onBackground = Ink,
-                    onSurface = Ink,
-                ),
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Paper,
-                ) {
-                    MeloScreen()
-                }
-            }
-        }
+        setContent { MeloScreen() }
     }
 }
 
@@ -156,48 +135,57 @@ private fun MeloScreen() {
         onDispose { player.release() }
     }
 
-    // Converting the whole queue on every recomposition (position ticks 2-3x/sec
-    // while playing) was a major source of jank; only redo it when inputs change.
+    val actions = remember(player) {
+        PlayerActions(
+            playTrack = {
+                player.play(
+                    it,
+                    RelatedQueue.related(
+                        it,
+                        tracks,
+                        engagement = player.engagementSnapshot(),
+                        taste = MusicTaste.snapshot(context),
+                    ),
+                )
+            },
+            playTrackQueue = { track, queue -> player.play(track, queue) },
+            playYouTubeQueue = player::playYouTubeQueue,
+            playOnlineQueue = player::playOnlineQueue,
+            playQueueTrack = { player.playFromQueue(it.localTrack) },
+            moveQueueItem = player::moveQueueItem,
+            removeQueueItem = player::removeQueueItem,
+            playPause = player::togglePlayback,
+            previous = player::skipToPrevious,
+            next = player::skipToNext,
+            seek = player::seekTo,
+            toggleShuffle = player::toggleShuffle,
+            toggleRepeat = player::toggleRepeat,
+            switchSource = player::switchPlaybackSource,
+            stop = player::stopPlayback,
+        )
+    }
+    // Remembered: converting the whole queue on every recomposition was a
+    // major source of jank.
     val currentPlaybackTrack = remember(player.currentTrack) { player.currentTrack?.toPlaybackTrack() }
     val playbackQueue = remember(player.queue) { player.queue.map(Track::toPlaybackTrack) }
 
     MeloApp(
-        tracks = tracks,
-        loading = loading,
-        libraryError = libraryError,
-        permissionGranted = permissionGranted,
-        currentTrack = currentPlaybackTrack,
-        isPlaying = player.isPlaying,
-        positionState = player.positionMsState,
-        playbackQueue = playbackQueue,
-        playerError = player.errorMessage,
-        shuffleEnabled = player.shuffleEnabled,
-        repeatEnabled = player.repeatEnabled,
-        onStopPlayback = player::stopPlayback,
-        onPlayTrackQueue = { track, queue -> player.play(track, queue) },
-        onPlayYouTubeQueue = player::playYouTubeQueue,
-        onPlayOnlineQueue = player::playOnlineQueue,
-        onPlayTrack = {
-            player.play(
-                it,
-                RelatedQueue.related(
-                    it,
-                    tracks,
-                    engagement = player.engagementSnapshot(),
-                    taste = MusicTaste.snapshot(context),
-                ),
-            )
-        },
-        onPlayQueueTrack = { track -> player.playFromQueue(track.localTrack) },
-        onMoveQueueItem = player::moveQueueItem,
-        onRemoveQueueItem = player::removeQueueItem,
-        onPlayPause = player::togglePlayback,
-        onPrevious = player::skipToPrevious,
-        onNext = player::skipToNext,
-        onSeek = player::seekTo,
-        onToggleShuffle = player::toggleShuffle,
-        onToggleRepeat = player::toggleRepeat,
-        onSwitchSource = player::switchPlaybackSource,
+        library = LibraryUiState(
+            tracks = tracks,
+            loading = loading,
+            error = libraryError,
+            permissionGranted = permissionGranted,
+        ),
+        player = PlayerUiState(
+            track = currentPlaybackTrack,
+            isPlaying = player.isPlaying,
+            positionState = player.positionMsState,
+            queue = playbackQueue,
+            error = player.errorMessage,
+            shuffleEnabled = player.shuffleEnabled,
+            repeatEnabled = player.repeatEnabled,
+        ),
+        actions = actions,
         onRequestPermission = { permissionLauncher.launch(audioPermission()) },
     )
 }

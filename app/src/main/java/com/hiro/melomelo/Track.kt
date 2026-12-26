@@ -25,4 +25,10 @@ data class Track(
 ) {
     val isPending: Boolean
         get() = pendingVideoId != null || pendingAddonTrackId != null
+
+    val isYouTubeStream: Boolean
+        get() = !isPending && (uri.scheme == "http" || uri.scheme == "https") &&
+            (uri.host?.endsWith(".googlevideo.com", ignoreCase = true) == true ||
+                uri.host.equals("googlevideo.com", ignoreCase = true) ||
+                (sourceVideoId != null && (addonSourceId == null || addonSourceId == "yt")))
 }
