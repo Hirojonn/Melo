@@ -958,10 +958,10 @@ class LocalAudioPlayer(context: Context) {
             if (nextIndex !in 0 until connectedController.mediaItemCount) continue
             val track = queue.getOrNull(nextIndex)
                 ?: findTrack(connectedController.getMediaItemAt(nextIndex)) ?: continue
-            // Only refresh pending entries and expiring googlevideo URLs.
+            // Pending entries already have a shared load in prefetchNextPending.
             // Addon FLAC entries must never be replaced by a YouTube URL.
             val isGooglevideo = track.uri.host?.contains("googlevideo.com") == true
-            val shouldRefresh = track.isPending || isGooglevideo
+            val shouldRefresh = !track.isPending && isGooglevideo
             if (!shouldRefresh || !playablePrefetchAttempts.add(track.id)) continue
             scope.launch {
                 val refreshed = withTimeoutOrNull(8_000) { resolveFreshPlayableTrack(track) }
@@ -982,11 +982,7 @@ class LocalAudioPlayer(context: Context) {
 
     /** Shared fresh-source resolver for Next/Previous/prefetch/error paths. */
     private suspend fun resolveFreshPlayableTrack(track: Track): Track? {
-        track.pendingVideoId?.let { videoId ->
-            YouTubeMusic.resolveStream(videoId, appContext).getOrNull()?.let { stream ->
-                return track.copy(uri = Uri.parse(stream.url), pendingVideoId = null)
-            }
-        }
+        if (track.isPending) return recoverFailedTrackBeforePlay(track)
         track.sourceVideoId?.let { videoId ->
             YouTubeMusic.resolveStream(videoId, appContext).getOrNull()?.let { stream ->
                 return track.copy(
@@ -1673,7 +1669,7 @@ class LocalAudioPlayer(context: Context) {
                 val after = tracks.drop(startIndex + 1).map(::mediaItemFor)
                 if (released) return@launch
                 withContext(Dispatchers.Main) {
-                    if (released) return@withContext
+                    if (released || player.currentMediaItem?.mediaId != track.id.toString()) return@withContext
                     try {
                         // Bulk IPC: one call per side instead of one binder call
                         // per song. A large library otherwise blocked the main

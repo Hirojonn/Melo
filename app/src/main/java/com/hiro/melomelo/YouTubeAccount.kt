@@ -47,7 +47,8 @@ internal object YouTubeAccount {
     private const val LINKED = "youtube_channel"
     private fun prefs(context: Context) = context.getSharedPreferences("melo_account", Context.MODE_PRIVATE)
 
-    fun request(): AuthorizationRequest = AuthorizationRequest.builder()
+    fun request(account: android.accounts.Account? = null): AuthorizationRequest = AuthorizationRequest.builder()
+        .apply { if (account != null) setAccount(account) }
         .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/youtube.readonly")))
         .build()
 

@@ -13,6 +13,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -117,7 +119,7 @@ internal fun MotionCanvas(color: Color, seed: Int, animate: Boolean, modifier: M
 @Composable
 internal fun TrackCanvas(
     id: String, accent: Color, playing: Boolean, showOptions: Boolean, dismiss: () -> Unit, modifier: Modifier,
-    noArtwork: Boolean,
+    noArtwork: Boolean, youtubeId: String?, musicPlaying: Boolean, pauseMusic: () -> Unit,
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE) }
@@ -147,6 +149,15 @@ internal fun TrackCanvas(
             }.onFailure { issue = "Choose a local video that allows ongoing access." }
         }
     }
+    var watching by remember(id) { mutableStateOf<String?>(null) }
+    val foreground = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(foreground, musicPlaying) {
+        if (!foreground || musicPlaying) watching = null
+    }
+    if (watching != null && foreground && !musicPlaying) {
+        YouTubeCanvasPlayer(watching!!) { watching = null }
+        return
+    }
     if (enabled.value && !LocalReduceMotion.current && lifecycle.isAtLeast(Lifecycle.State.RESUMED)) {
         val video = clip
         if (video == null || issue != null) {
@@ -158,7 +169,13 @@ internal fun TrackCanvas(
         }
     }
     if (showOptions) MeloSheet("Canvas", dismiss) {
-        CanvasSetting(enabled)
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            YouTubeCanvasPicker(id, youtubeId) { video ->
+                if (musicPlaying) pauseMusic()
+                dismiss()
+                watching = video
+            }
+            CanvasSetting(enabled)
         if (enabled.value) {
             Text("Pick a short video from this device for this song. It will loop without sound.",
                 color = LocalMeloPalette.current.muted, style = MeloType.Body)
@@ -167,6 +184,7 @@ internal fun TrackCanvas(
                 { pickingFor = id; picker.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth().padding(top = MeloSpacing.lg))
             if (clip != null) MeloGhostButton("Use animated artwork", { setClip(null); dismiss() },
                 Modifier.fillMaxWidth().padding(top = MeloSpacing.sm))
+        }
         }
     }
 }

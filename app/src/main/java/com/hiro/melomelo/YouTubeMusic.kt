@@ -2,11 +2,9 @@ package com.hiro.melomelo
 
 import android.content.Context
 import android.util.Log
-import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.NewPipe
@@ -367,19 +365,11 @@ internal object YouTubeMusic {
     private const val STREAM_CACHE_TTL_MS = 25 * 60_000L
     private val streamCache =
         java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
-    private val prefetching = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pendingStreams = SharedLoads<String, Result<ResolvedStream>>(resolverScope)
 
-    /** Warm the stream cache in the background so a later tap starts at once. */
     suspend fun prefetchStream(videoId: String, context: Context?) {
-        if (videoId.isBlank()) return
-        val cached = streamCache[videoId]
-        if (cached != null && cached.second > System.currentTimeMillis()) return
-        if (!prefetching.add(videoId)) return
-        try {
-            resolveStream(videoId, context)
-        } finally {
-            prefetching.remove(videoId)
-        }
+        if (videoId.isNotBlank()) resolveStream(videoId, context)
     }
 
     /** Current player signature timestamp (from the live player JS), cached per process. */
@@ -432,17 +422,24 @@ internal object YouTubeMusic {
             }
             streamCache.remove(videoId, url to expiresAt)
         }
+        val app = context?.applicationContext
+        return pendingStreams.load(videoId) { resolveUncached(videoId, app) }
+    }
+
+    private suspend fun resolveUncached(videoId: String, context: Context?): Result<ResolvedStream> {
+        streamCache[videoId]?.let { (url, deadline) ->
+            if (deadline > System.currentTimeMillis()) return Result.success(ResolvedStream(url))
+        }
         // Race every resolver in parallel (WEB_REMIX + PO token, both
         // ANDROID_VR clients, ANDROID_MUSIC, NewPipe): the first verified
         // stream wins. The old sequential cascade waited for each failing
         // client in turn, which made the first play take many seconds.
         val resolved = try {
-            coroutineScope {
-                val candidates = mutableListOf<Deferred<ResolvedStream?>>()
+            val candidates = buildList<suspend () -> ResolvedStream?> {
                 if (context != null) {
-                    candidates += async { resolveWebRemix(videoId, context).getOrNull() }
+                    add { resolveWebRemix(videoId, context).getOrNull() }
                 }
-                candidates += async {
+                add {
                     resolveWithClient(
                         videoId = videoId,
                         clientName = "ANDROID_VR",
@@ -457,7 +454,7 @@ internal object YouTubeMusic {
                         osVersion = "18.5.0",
                     ).getOrNull()
                 }
-                candidates += async {
+                add {
                     resolveWithClient(
                         videoId = videoId,
                         clientName = "ANDROID_VR",
@@ -474,7 +471,7 @@ internal object YouTubeMusic {
                         deviceModel = "Quest 3",
                     ).getOrNull()
                 }
-                candidates += async {
+                add {
                     resolveWithClient(
                         videoId = videoId,
                         clientName = "ANDROID_MUSIC",
@@ -488,19 +485,11 @@ internal object YouTubeMusic {
                         androidSdkVersion = 34,
                     ).getOrNull()
                 }
-                candidates += async { resolveNewPipe(videoId).getOrNull() }
-                var winner: ResolvedStream? = null
-                val remaining = candidates.toMutableList()
-                while (winner == null && remaining.isNotEmpty()) {
-                    val finished = select<Deferred<ResolvedStream?>> {
-                        remaining.forEach { deferred -> deferred.onAwait { deferred } }
-                    }
-                    remaining.remove(finished)
-                    winner = finished.await()
-                }
-                candidates.forEach { it.cancel() }
-                winner
+                add { resolveNewPipe(videoId).getOrNull() }
             }
+            // A structured coroutineScope waits for cancelled blocking network reads.
+            // firstPlayable cancels the losers without holding up the winning result.
+            resolverScope.firstPlayable(candidates, TIMEOUT_MS * 2L) { it() }
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
         } catch (error: Exception) {

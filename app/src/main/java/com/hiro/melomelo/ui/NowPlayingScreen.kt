@@ -110,7 +110,7 @@ internal fun NowPlayingScreen(
     val track = player.track
     var sheet by remember { mutableStateOf<PlayerSheet?>(null) }
     var showLyrics by rememberSaveable { mutableStateOf(false) }
-    var canvasOptions by remember { mutableStateOf(false) }
+    var canvasOptions by remember(track?.id) { mutableStateOf(false) }
     val lyrics = rememberLyrics(track, enabled = showLyrics)
 
     // The controls glide up a small distance in the draw phase; the poster and
@@ -213,7 +213,9 @@ internal fun NowPlayingScreen(
         Poster(track, layer)
         if (track != null) {
             TrackCanvas(track.id, accent, player.isPlaying && sheet == null && !showLyrics,
-                canvasOptions, { canvasOptions = false }, layer, noArtwork = track.artwork == null)
+                canvasOptions, { canvasOptions = false }, layer, noArtwork = track.artwork == null,
+                youtubeId = track.localTrack.sourceVideoId, musicPlaying = player.isPlaying,
+                pauseMusic = actions.playPause)
         }
         Box(Modifier.fillMaxSize().background(if (sideBySide) sideScrimBrush else scrimBrush))
 

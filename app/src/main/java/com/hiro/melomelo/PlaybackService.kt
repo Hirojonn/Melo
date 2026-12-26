@@ -259,7 +259,7 @@ class PlaybackService : MediaSessionService() {
             .setBufferDurationsMs(
                 AudioFidelity.LOAD_MIN_BUFFER_MS,
                 AudioFidelity.LOAD_MAX_BUFFER_MS,
-                1000,
+                350, // Initial playback and seeks. Keep a larger safety margin after a stall.
                 2500,
             )
             .setTargetBufferBytes(32 * 1024 * 1024)

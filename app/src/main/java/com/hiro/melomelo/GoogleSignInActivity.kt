@@ -1,5 +1,7 @@
 package com.hiro.melomelo
 
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,12 +33,38 @@ class GoogleSignInActivity : ComponentActivity() {
     private var error by mutableStateOf<String?>(null)
     private var verified by mutableStateOf<YouTubeProfile?>(null)
     private val consent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        if (result.resultCode != RESULT_OK) {
-            failed("Sign-in cancelled. No account was connected.")
+        val data = result.data
+        if (data == null) {
+            failed(googleAuthMessage(null))
+        } else if (data.action == ActivityResultContracts.StartIntentSenderForResult.ACTION_INTENT_SENDER_REQUEST) {
+            failed("Couldn’t open Google consent. Update Google Play services and retry.")
         } else {
-            runCatching { client.getAuthorizationResultFromIntent(result.data).accessToken }
-                .onSuccess(::verify).onFailure { failed() }
+            // Google can include a useful ApiException even when Android reports RESULT_CANCELED.
+            runCatching { client.getAuthorizationResultFromIntent(data) }
+                .onSuccess {
+                    if (result.resultCode == RESULT_OK) verify(it.accessToken)
+                    else failed(googleAuthMessage(null))
+                }
+                .onFailure { failed(googleAuthMessage((it as? ApiException)?.statusCode)) }
         }
+    }
+
+    private val chooseAccount = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+        if (result.resultCode != RESULT_OK || name.isNullOrBlank()) {
+            failed("No Google account selected. Choose an account to continue.")
+        } else {
+            authorize(Account(name, "com.google"))
+        }
+    }
+
+    private fun selectAccount() {
+        checking = true
+        error = null
+        val picker = AccountManager.newChooseAccountIntent(
+            null, null, arrayOf("com.google"), null, null, null, null,
+        )
+        runCatching { chooseAccount.launch(picker) }.onFailure { authorize(null) }
     }
 
     private fun failed(message: String = "Couldn’t connect to Google. Check Google Play services and try again.") {
@@ -44,15 +72,13 @@ class GoogleSignInActivity : ComponentActivity() {
         error = message
     }
 
-    private fun authorize() {
+    private fun authorize(account: Account?) {
         checking = true
         error = null
-        client.authorize(YouTubeAccount.request()).addOnCompleteListener { task ->
+        client.authorize(YouTubeAccount.request(account)).addOnCompleteListener { task ->
             if (isFinishing || isDestroyed) return@addOnCompleteListener
             when {
-                (task.exception as? ApiException)?.statusCode == 10 ->
-                    failed("Google sign-in isn’t configured for this build. Register its Android OAuth client.")
-                !task.isSuccessful -> failed()
+                !task.isSuccessful -> failed(googleAuthMessage((task.exception as? ApiException)?.statusCode))
                 task.result.hasResolution() -> {
                     val intent = task.result.pendingIntent ?: return@addOnCompleteListener failed()
                     runCatching { consent.launch(IntentSenderRequest.Builder(intent).build()) }.onFailure { failed() }
@@ -110,7 +136,7 @@ class GoogleSignInActivity : ComponentActivity() {
                         channel != null -> "Connect this channel"
                         else -> "Continue with Google"
                     }, {
-                        if (channel == null) authorize() else {
+                        if (channel == null) selectAccount() else {
                             YouTubeAccount.connect(this@GoogleSignInActivity, channel)
                             setResult(RESULT_OK)
                             finish()
@@ -121,4 +147,12 @@ class GoogleSignInActivity : ComponentActivity() {
             }
         }
     }
+}
+
+internal fun googleAuthMessage(code: Int?): String = when (code) {
+    10, 12500 -> "Google sign-in setup error ($code). Check the Android OAuth client, package and signing SHA-1."
+    7 -> "Google couldn’t connect (7). Check your internet connection and retry."
+    16, 12501, null -> "Google didn’t complete consent. If you didn’t cancel, check the OAuth test users and Android client for this build." +
+        (code?.let { " ($it)" } ?: "")
+    else -> "Google authorization failed ($code). Check Google Play services and retry."
 }
